@@ -283,6 +283,9 @@ void DSUControllerProvider::reader_thread()
 		if (len < sizeof(ServerMessage)) // cant be a valid message
 			continue;
 
+		if (sender_endpoint != m_receiver_endpoint) // only the server we asked may answer
+			continue;
+
 		msg = (ServerMessage*)recv_buf.data();
 		//		}
 		//		catch (const std::exception&)
@@ -336,6 +339,8 @@ void DSUControllerProvider::reader_thread()
 				}
 
 				index = info->GetIndex();
+				if (index >= kMaxClients)
+					continue;
 #ifdef DEBUG_DSU_CLIENT
 			printf(" DSUControllerProvider::ReaderThread: received PortInfo for index %d\n", index);
 #endif
@@ -359,6 +364,8 @@ void DSUControllerProvider::reader_thread()
 				}
 
 				index = rsp->GetIndex();
+				if (index >= kMaxClients)
+					continue;
 #ifdef DEBUG_DSU_CLIENT
 			printf(" DSUControllerProvider::ReaderThread: received DataResponse for index %d\n", index);
 #endif
