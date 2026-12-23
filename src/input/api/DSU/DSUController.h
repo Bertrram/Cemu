@@ -25,6 +25,8 @@ public:
 
 	bool connect() override;
 	bool is_connected() override;
+
+	const ControllerState& calibrate() override;
 	
 	bool has_motion() override { return true; }
 	MotionSample get_motion_sample() override;

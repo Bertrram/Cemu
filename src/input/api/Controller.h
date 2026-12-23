@@ -101,7 +101,7 @@ public:
 	virtual bool has_battery() { return false; }
 	virtual bool has_low_battery() { return false; }
 
-	const ControllerState& calibrate();
+	virtual const ControllerState& calibrate();
 	const ControllerState& update_state();
 	const ControllerState& get_state() const { return m_last_state; }
 	const ControllerState& get_default_state() { return is_calibrated() ? m_default_state : calibrate(); }

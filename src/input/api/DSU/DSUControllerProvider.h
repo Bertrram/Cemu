@@ -25,6 +25,9 @@ struct DSUProviderSettings : public ControllerProviderSettings
 	{
 	}
 
+	// Omoio's local pad server. It sends every pad in use many times a second, and centers a pad at rest
+	bool IsOmoioPadServer() const { return port == 26762 && ip == "127.0.0.1"; }
+
 	bool operator==(const DSUProviderSettings& s) const
 	{
 		return port == s.port && ip == s.ip;
@@ -49,6 +52,8 @@ public:
 	{
 		// when was info updated last time
 		std::chrono::steady_clock::time_point last_update{};
+		// when was data updated last time
+		std::chrono::steady_clock::time_point last_data_update{};
 		uint64_t packet_index = 0; // our packet index count
 
 		PortInfoData info{};
@@ -97,6 +102,7 @@ private:
 	void reader_thread();
 	void writer_thread();
 	void integrate_motion(uint8_t index, const DataResponse& data_response);
+	bool is_outdated(std::chrono::steady_clock::time_point update_time) const;
 
 	std::mutex m_writer_mutex;
 	std::condition_variable m_writer_cond;

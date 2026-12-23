@@ -112,7 +112,14 @@ bool DSUControllerProvider::is_connected(uint8_t index) const
 		return false;
 
 	std::scoped_lock lock(m_mutex[index]);
-	return m_state[index].info.state == DsState::Connected;
+	return m_state[index].info.state == DsState::Connected && !is_outdated(m_state[index].last_update);
+}
+
+// Without this a pad whose server has ended or hangs would hold its last buttons and sticks for good.
+// Limited to Omoio's server, since other servers may only send when something changes
+bool DSUControllerProvider::is_outdated(std::chrono::steady_clock::time_point update_time) const
+{
+	return get_settings().IsOmoioPadServer() && std::chrono::steady_clock::now() - update_time > std::chrono::seconds(1);
 }
 
 DSUControllerProvider::ControllerState DSUControllerProvider::get_state(uint8_t index) const
@@ -121,6 +128,8 @@ DSUControllerProvider::ControllerState DSUControllerProvider::get_state(uint8_t 
 		return {};
 
 	std::scoped_lock lock(m_mutex[index]);
+	if (is_outdated(m_state[index].last_data_update))
+		return {};
 	return m_state[index];
 }
 
@@ -130,6 +139,8 @@ DSUControllerProvider::ControllerState DSUControllerProvider::get_prev_state(uin
 		return {};
 
 	std::scoped_lock lock(m_mutex[index]);
+	if (is_outdated(m_state[index].last_data_update))
+		return {};
 	return m_prev_state[index];
 }
 
@@ -242,6 +253,8 @@ MotionSample DSUControllerProvider::get_motion_sample(uint8_t index) const
 	if (index >= kMaxClients)
 		return MotionSample();
 	std::scoped_lock lock(m_mutex[index]);
+	if (is_outdated(m_state[index].last_data_update))
+		return MotionSample();
 	return m_state[index].motion_sample;
 }
 
@@ -463,5 +476,6 @@ DSUControllerProvider::ControllerState& DSUControllerProvider::ControllerState::
 {
 	this->operator=(static_cast<const PortInfo&>(data_response));
 	data = data_response.GetData();
+	last_data_update = last_update;
 	return *this;
 }
