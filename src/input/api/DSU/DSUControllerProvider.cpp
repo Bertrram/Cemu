@@ -278,6 +278,10 @@ void DSUControllerProvider::reader_thread()
 				printf(" DSUControllerProvider::ReaderThread: exception %s\n", ec.what());
 #endif
 
+			// nothing arrived within the receive timeout, which was wait enough
+			if (ec == boost::asio::error::timed_out)
+				continue;
+
 			// there's probably no server listening on the given address:port
 			if (first_read) // workaroud: first read always fails?
 				first_read = false;
