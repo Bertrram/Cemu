@@ -181,6 +181,22 @@ void WPADController::WPADRead(WPADStatus_t* status, bool ignore_input)
 	status->err = WPAD_ERR_NONE;
 }
 
+void WPADController::KPADReadAtRest(KPADStatus_t& status)
+{
+	switch (type())
+	{
+	case Pro:
+		status.ex_status.uc.release = m_last_holdvalue;
+		break;
+	case Classic:
+		status.ex_status.cl.release = m_last_holdvalue;
+		break;
+	default:
+		status.release = m_last_holdvalue;
+	}
+	m_last_holdvalue = 0;
+}
+
 void WPADController::KPADRead(KPADStatus_t& status, const BtnRepeat& repeat)
 {
 	uint32be* hold, *release, *trigger;

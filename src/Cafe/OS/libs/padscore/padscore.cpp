@@ -482,6 +482,8 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 		const auto btn_repeat = padscore::g_padscore.controller_data[channel].btn_repeat;
 		controller->KPADRead(*samplingBufs, btn_repeat);
 	}
+	else
+		controller->KPADReadAtRest(*samplingBufs);
 
 	if (errResult)
 		*errResult = KPAD_ERROR::NONE;

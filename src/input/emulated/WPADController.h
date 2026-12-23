@@ -123,6 +123,8 @@ public:
 	void WPADRead(WPADStatus_t* status, bool ignore_input);
 
 	void KPADRead(KPADStatus_t& status, const BtnRepeat& repeat);
+	// for a read while input is ignored: lets go of the buttons the last KPADRead reported
+	void KPADReadAtRest(KPADStatus_t& status);
 	virtual bool is_mpls_attached() { return false; }
 
 	enum class ConnectCallbackStatus

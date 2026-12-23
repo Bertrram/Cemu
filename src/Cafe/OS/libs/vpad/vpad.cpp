@@ -293,6 +293,7 @@ namespace vpad
 		}
 		else
 		{
+			controller->VPADReadAtRest(*status);
 			if (error)
 				*error = VPAD_READ_ERR_NONE;
 
