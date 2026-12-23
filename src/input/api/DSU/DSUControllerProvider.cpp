@@ -296,7 +296,9 @@ void DSUControllerProvider::reader_thread()
 		if (len < sizeof(ServerMessage)) // cant be a valid message
 			continue;
 
-		if (sender_endpoint != m_receiver_endpoint) // only the server we asked may answer
+		// Only the server we asked may answer. Another server can be on a machine with several addresses, and answer from
+		// a different one than it was asked on
+		if (get_settings().IsOmoioPadServer() && sender_endpoint != m_receiver_endpoint)
 			continue;
 
 		msg = (ServerMessage*)recv_buf.data();
