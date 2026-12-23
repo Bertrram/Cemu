@@ -103,6 +103,7 @@ private:
 	void writer_thread();
 	void integrate_motion(uint8_t index, const DataResponse& data_response);
 	bool is_outdated(std::chrono::steady_clock::time_point update_time) const;
+	void renew_silent_requests();
 
 	std::mutex m_writer_mutex;
 	std::condition_variable m_writer_cond;
@@ -118,6 +119,10 @@ private:
 	mutable std::array<std::condition_variable, kMaxClients> m_wait_cond;
 
 	std::queue<std::unique_ptr<ClientMessage>> m_writer_jobs;
+
+	// the pads whose data was asked for, and when the silent ones were last asked for again
+	std::array<std::atomic_bool, kMaxClients> m_data_requested{};
+	std::chrono::steady_clock::time_point m_last_renewal{};
 
 	std::array<WiiUMotionHandler, kMaxClients> m_motion_handler;
 	std::array<uint64, kMaxClients> m_last_motion_timestamp{};

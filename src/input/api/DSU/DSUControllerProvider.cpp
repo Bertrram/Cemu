@@ -241,11 +241,37 @@ void DSUControllerProvider::request_pad_data(uint8_t index)
 	if (index >= kMaxClients)
 		return;
 
+	m_data_requested[index] = true;
 	auto msg = std::make_unique<DataRequest>(m_uid, index);
 
 	std::scoped_lock lock(m_writer_mutex);
 	m_writer_jobs.push(std::move(msg));
 	m_writer_cond.notify_one();
+}
+
+// Data is otherwise only asked for again when a packet arrives, so a server that was restarted, or has forgotten us while
+// it hung, would never hear from us again
+void DSUControllerProvider::renew_silent_requests()
+{
+	if (!get_settings().IsOmoioPadServer())
+		return;
+
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_last_renewal < std::chrono::milliseconds(500))
+		return;
+	m_last_renewal = now;
+
+	for (uint8_t i = 0; i < kMaxClients; ++i)
+	{
+		if (!m_data_requested[i])
+			continue;
+
+		std::unique_lock lock(m_mutex[i]);
+		const bool silent = is_outdated(m_state[i].last_data_update);
+		lock.unlock();
+		if (silent)
+			request_pad_data(i);
+	}
 }
 
 MotionSample DSUControllerProvider::get_motion_sample(uint8_t index) const
@@ -265,6 +291,8 @@ void DSUControllerProvider::reader_thread()
 	bool first_read = true;
 	while (m_running.load(std::memory_order_relaxed))
 	{
+		renew_silent_requests();
+
 		ServerMessage* msg;
 		//try
 		//{
