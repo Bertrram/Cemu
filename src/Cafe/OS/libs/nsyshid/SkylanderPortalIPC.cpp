@@ -32,6 +32,7 @@ namespace nsyshid::SkylanderPortalIPC
 	constexpr size_t MAX_COMMAND_SIZE = 4096;
 	constexpr sint64 COMMAND_TIMEOUT_MS = 1000;
 	constexpr sint32 POLL_INTERVAL_MS = 100;
+	constexpr sint64 MAX_HUSH_SECONDS = 60;
 
 #ifdef MSG_NOSIGNAL
 	// a client that has gone away must not end Cemu with SIGPIPE
@@ -40,7 +41,8 @@ namespace nsyshid::SkylanderPortalIPC
 	constexpr sint32 SEND_FLAGS = 0;
 #endif
 
-	static std::atomic_bool s_inputHushed = false;
+	// input is hushed until this time. The epoch is long past and means not hushed, max() means until "hush off"
+	static std::atomic<std::chrono::steady_clock::time_point> s_hushedUntil{std::chrono::steady_clock::time_point{}};
 	// the emulated devices the running title started with, as Start() read them from the settings
 	static std::atomic_bool s_portalEmulated = false;
 	static std::atomic_bool s_baseEmulated = false;
@@ -183,12 +185,22 @@ namespace nsyshid::SkylanderPortalIPC
 		return "ok\n";
 	}
 
+	// "hush on" lasts until "hush off". "hush on <seconds>" ends by itself unless it is sent again, so that a client which
+	// is gone before it could say "off" doesn't leave the title without controllers
 	static std::string HandleHush(std::string_view argument)
 	{
+		constexpr std::string_view TIMED_PREFIX = "on ";
 		if (argument == "on")
-			s_inputHushed = true;
+			s_hushedUntil = std::chrono::steady_clock::time_point::max();
 		else if (argument == "off")
-			s_inputHushed = false;
+			s_hushedUntil = std::chrono::steady_clock::time_point{};
+		else if (argument.starts_with(TIMED_PREFIX))
+		{
+			sint64 seconds;
+			if (!ParseNumber(argument.substr(TIMED_PREFIX.size()), seconds) || seconds < 1 || seconds > MAX_HUSH_SECONDS)
+				return "error invalid seconds\n";
+			s_hushedUntil = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+		}
 		else
 			return "error invalid argument\n";
 		return "ok\n";
@@ -911,7 +923,7 @@ namespace nsyshid::SkylanderPortalIPC
 			return;
 		}
 
-		s_inputHushed = false;
+		s_hushedUntil = std::chrono::steady_clock::time_point{};
 		s_server = std::make_unique<Server>(listenSocket);
 		cemuLog_log(LogType::Force, "Skylanders portal IPC: listening on 127.0.0.1:{}", port);
 	}
@@ -921,12 +933,12 @@ namespace nsyshid::SkylanderPortalIPC
 		if (!s_server)
 			return;
 		s_server.reset();
-		s_inputHushed = false;
+		s_hushedUntil = std::chrono::steady_clock::time_point{};
 		cemuLog_log(LogType::Force, "Skylanders portal IPC: stopped");
 	}
 
 	bool IsInputHushed()
 	{
-		return s_inputHushed;
+		return std::chrono::steady_clock::now() < s_hushedUntil.load();
 	}
 } // namespace nsyshid::SkylanderPortalIPC
