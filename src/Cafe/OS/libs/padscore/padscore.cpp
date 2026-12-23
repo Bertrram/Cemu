@@ -74,6 +74,12 @@ namespace padscore
 
 		int max_controllers = kWPADMaxControllers; // max bt controllers?
 	} g_padscore;
+
+	// the title sees every controller at rest while the input settings window is open or a menu is over the game
+	static bool IsInputIgnored()
+	{
+		return g_inputConfigWindowHasFocus || nsyshid::SkylanderPortalIPC::IsInputHushed();
+	}
 }
 
 
@@ -177,7 +183,7 @@ void padscoreExport_WPADRead(PPCInterpreter_t* hCPU)
 	{
 		if(const auto controller = InputManager::instance().get_wpad_controller(channel) )
 		{
-			controller->WPADRead(wpadStatus);
+			controller->WPADRead(wpadStatus, padscore::IsInputIgnored());
 		}
 	}
 	else
@@ -307,7 +313,7 @@ void padscoreExport_KPADGetUnifiedWpadStatus(PPCInterpreter_t* hCPU)
 			case WPAD_FMT_CORE_ACC_DPD:
 			{
 				status->fmt = controller->get_data_format();
-				controller->WPADRead(&status->u.core);
+				controller->WPADRead(&status->u.core, padscore::IsInputIgnored());
 				break;
 			}
 			default:
@@ -471,7 +477,7 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 	samplingBufs->wpadErr = WPAD_ERR_NONE;
 	samplingBufs->data_format = controller->get_data_format();
 	samplingBufs->devType = controller->get_device_type();
-	if(!g_inputConfigWindowHasFocus && !nsyshid::SkylanderPortalIPC::IsInputHushed())
+	if(!padscore::IsInputIgnored())
 	{
 		const auto btn_repeat = padscore::g_padscore.controller_data[channel].btn_repeat;
 		controller->KPADRead(*samplingBufs, btn_repeat);

@@ -2,6 +2,8 @@
 #include "input/InputManager.h"
 #include "audio/IAudioInputAPI.h"
 #include "config/CemuConfig.h"
+#include "gui/wxgui.h"
+#include "Cafe/OS/libs/nsyshid/SkylanderPortalIPC.h"
 
 enum class MIC_RESULT
 {
@@ -440,7 +442,9 @@ void mic_updateOnAXFrame()
 		sint16 micSampleData[micSampleCount];
 
 		auto controller = InputManager::instance().get_vpad_controller(drcIndex);
-		if( controller && controller->is_mic_active() )
+		// the mic button is only updated by VPADRead, so one held as input was hushed would stay down
+		const bool inputIgnored = g_inputConfigWindowHasFocus || nsyshid::SkylanderPortalIPC::IsInputHushed();
+		if( controller && controller->is_mic_active() && !inputIgnored )
 		{
 			for(sint32 i=0; i<micSampleCount; i++)
 			{
