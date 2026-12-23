@@ -25,6 +25,9 @@ struct DSUProviderSettings : public ControllerProviderSettings
 	{
 	}
 
+	// Omoio's local pad server. It sends every pad in use many times a second, and centers a pad at rest
+	bool IsOmoioPadServer() const { return port == 26762 && ip == "127.0.0.1"; }
+
 	bool operator==(const DSUProviderSettings& s) const
 	{
 		return port == s.port && ip == s.ip;
@@ -49,6 +52,8 @@ public:
 	{
 		// when was info updated last time
 		std::chrono::steady_clock::time_point last_update{};
+		// when was data updated last time
+		std::chrono::steady_clock::time_point last_data_update{};
 		uint64_t packet_index = 0; // our packet index count
 
 		PortInfoData info{};
@@ -97,6 +102,8 @@ private:
 	void reader_thread();
 	void writer_thread();
 	void integrate_motion(uint8_t index, const DataResponse& data_response);
+	bool is_outdated(std::chrono::steady_clock::time_point update_time) const;
+	void renew_silent_requests();
 
 	std::mutex m_writer_mutex;
 	std::condition_variable m_writer_cond;
@@ -112,6 +119,10 @@ private:
 	mutable std::array<std::condition_variable, kMaxClients> m_wait_cond;
 
 	std::queue<std::unique_ptr<ClientMessage>> m_writer_jobs;
+
+	// the pads whose data was asked for, and when the silent ones were last asked for again
+	std::array<std::atomic_bool, kMaxClients> m_data_requested{};
+	std::chrono::steady_clock::time_point m_last_renewal{};
 
 	std::array<WiiUMotionHandler, kMaxClients> m_motion_handler;
 	std::array<uint64, kMaxClients> m_last_motion_timestamp{};

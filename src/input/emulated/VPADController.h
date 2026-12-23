@@ -55,6 +55,8 @@ public:
 	Type type() const override { return VPAD; }
 
 	void VPADRead(VPADStatus_t& status, const BtnRepeat& repeat);
+	// for a read while input is ignored: lets go of the buttons the last VPADRead reported
+	void VPADReadAtRest(VPADStatus_t& status);
 
 	void update() override;
 

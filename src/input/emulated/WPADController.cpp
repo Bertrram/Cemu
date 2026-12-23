@@ -65,20 +65,27 @@ uint32 WPADController::get_emulated_button_flag(WPADDataFormat format, uint32 id
 	return 0;
 }
 
-void WPADController::WPADRead(WPADStatus_t* status)
+void WPADController::WPADRead(WPADStatus_t* status, bool ignore_input)
 {
-	controllers_update_states();
 	uint32 button = 0;
-	for (uint32 i = 1; i < get_highest_mapping_id(); ++i)
+	glm::vec2 axis{};
+	glm::vec2 rotation{};
+	if (!ignore_input)
 	{
-		if (is_mapping_down(i))
+		controllers_update_states();
+		for (uint32 i = 1; i < get_highest_mapping_id(); ++i)
 		{
-			const uint32 value = get_emulated_button_flag(m_data_format, i);
-			button |= value;
+			if (is_mapping_down(i))
+			{
+				const uint32 value = get_emulated_button_flag(m_data_format, i);
+				button |= value;
+			}
 		}
-	}
 
-	m_homebutton_down |= is_home_down();
+		m_homebutton_down |= is_home_down();
+		axis = get_axis();
+		rotation = get_rotation();
+	}
 
 	// todo fill position api from wiimote
 
@@ -102,7 +109,6 @@ void WPADController::WPADRead(WPADStatus_t* status)
 		memset(ex_status, 0x00, sizeof(*ex_status));
 		ex_status->button = button;
 
-		auto axis = get_axis();
 		axis *= 127.0f;
 		ex_status->fsStickX = (sint8)axis.x;
 		ex_status->fsStickY = (sint8)axis.y;
@@ -120,12 +126,10 @@ void WPADController::WPADRead(WPADStatus_t* status)
 		memset(ex_status, 0x00, sizeof(*ex_status));
 		ex_status->clButton = button;
 		
-		auto axis = get_axis();
 		axis *= 2048.0f;
 		ex_status->clLStickX = (uint16)axis.x;
 		ex_status->clLStickY = (uint16)axis.y;
 
-		auto rotation = get_rotation();
 		rotation *= 2048.0f;
 		ex_status->clRStickX = (uint16)rotation.x;
 		ex_status->clRStickY = (uint16)rotation.y;
@@ -159,12 +163,10 @@ void WPADController::WPADRead(WPADStatus_t* status)
 		ex_status->cable = TRUE;
 		ex_status->charge = TRUE;
 
-		auto axis = get_axis();
 		axis *= 2048.0f;
 		ex_status->ucLStickX = (uint16)axis.x;
 		ex_status->ucLStickY = (uint16)axis.y;
 
-		auto rotation = get_rotation();
 		rotation *= 2048.0f;
 		ex_status->ucRStickX = (uint16)rotation.x;
 		ex_status->ucRStickY = (uint16)rotation.y;
@@ -177,6 +179,22 @@ void WPADController::WPADRead(WPADStatus_t* status)
 
 	status->dev = get_device_type();
 	status->err = WPAD_ERR_NONE;
+}
+
+void WPADController::KPADReadAtRest(KPADStatus_t& status)
+{
+	switch (type())
+	{
+	case Pro:
+		status.ex_status.uc.release = m_last_holdvalue;
+		break;
+	case Classic:
+		status.ex_status.cl.release = m_last_holdvalue;
+		break;
+	default:
+		status.release = m_last_holdvalue;
+	}
+	m_last_holdvalue = 0;
 }
 
 void WPADController::KPADRead(KPADStatus_t& status, const BtnRepeat& repeat)
