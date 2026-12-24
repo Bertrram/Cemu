@@ -69,10 +69,11 @@ namespace nsyshid
 			}
 
 			// whether the title was told about the figure that is on the slot now. Until then its reads and writes
-			// can only be meant for the figure that was there before
+			// can only be meant for the figure that was there before, whose own changes may still wait to be read. Only READY
+			// may be left when the title knows this one
 			bool IsKnownToTitle() const
 			{
-				return (status & 1) && IsOccupied();
+				return (status & 1) && queuedStatus.size() <= 1;
 			}
 
 			enum : uint8
