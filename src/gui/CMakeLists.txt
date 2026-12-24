@@ -69,6 +69,7 @@ add_library(CemuGui
   helpers/wxHelpers.cpp
   helpers/wxHelpers.h
   helpers/wxLogEvent.h
+  helpers/wxSafeMenu.h
   helpers/wxWayland.cpp
   helpers/wxWayland.h
   input/InputAPIAddWindow.cpp
