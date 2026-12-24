@@ -33,6 +33,9 @@ namespace nsyshid::SkylanderPortalIPC
 	constexpr sint64 COMMAND_TIMEOUT_MS = 1000;
 	constexpr sint32 POLL_INTERVAL_MS = 100;
 	constexpr sint64 MAX_HUSH_SECONDS = 60;
+	// what "remove" and "clear" answer when a figure came off but its file couldn't be written. Still an "ok", as the figure
+	// is off, so a client that doesn't know the words takes it as one
+	constexpr const char* NOT_SAVED = "ok not saved\n";
 
 #ifdef MSG_NOSIGNAL
 	// a client that has gone away must not end Cemu with SIGPIPE
@@ -155,17 +158,23 @@ namespace nsyshid::SkylanderPortalIPC
 		if (slot < 0 || slot >= MAX_SKYLANDERS)
 			return "error invalid slot\n";
 
-		if (!g_skyportal.RemoveSkylander((uint8)slot))
+		bool saved = true;
+		if (!g_skyportal.RemoveSkylander((uint8)slot, &saved))
 			return "error slot empty\n";
 
-		return "ok\n";
+		return saved ? "ok\n" : NOT_SAVED;
 	}
 
 	static std::string HandleClear()
 	{
+		bool allSaved = true;
 		for (uint8 slot = 0; slot < MAX_SKYLANDERS; slot++)
-			g_skyportal.RemoveSkylander(slot);
-		return "ok\n";
+		{
+			bool saved = true;
+			g_skyportal.RemoveSkylander(slot, &saved);
+			allSaved &= saved;
+		}
+		return allSaved ? "ok\n" : NOT_SAVED;
 	}
 
 	static std::string HandleCreate(uint16 skyId, uint16 skyVar, std::string_view path)

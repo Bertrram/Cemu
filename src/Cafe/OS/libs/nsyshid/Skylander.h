@@ -56,7 +56,24 @@ namespace nsyshid
 			std::queue<uint8> queuedStatus;
 			std::array<uint8, SKY_FIGURE_SIZE> data{};
 			uint32 lastId = 0;
+			bool saveFailed = false;
+			uint32 blocksWritten = 0;
+			std::chrono::steady_clock::time_point lastWrite;
+			bool lateWriteLogged = false;
 			void Save();
+
+			// whether the slot has a figure on it, which the title may not have been told yet
+			bool IsOccupied() const
+			{
+				return (queuedStatus.empty() ? status : queuedStatus.back()) & 1;
+			}
+
+			// whether the title was told about the figure that is on the slot now. Until then its reads and writes
+			// can only be meant for the figure that was there before
+			bool IsKnownToTitle() const
+			{
+				return (status & 1) && IsOccupied();
+			}
 
 			enum : uint8
 			{
@@ -86,7 +103,8 @@ namespace nsyshid
 						uint8* replyBuf);
 
 		uint8 LoadSkylander(uint8* buf, std::unique_ptr<FileStream> file, sint32 requestedSlot = -1);
-		bool RemoveSkylander(uint8 skyNum);
+		// saved is set to whether the figure's file has all of its data, and only when there was a figure to remove
+		bool RemoveSkylander(uint8 skyNum, bool* saved = nullptr);
 		bool GetLoadedSkylander(uint8 skyNum, uint16& skyId, uint16& skyVar);
 		bool CreateSkylander(fs::path pathName, uint16 skyId, uint16 skyVar);
 		uint16 SkylanderCRC16(uint16 initValue, const uint8* buffer, uint32 size);

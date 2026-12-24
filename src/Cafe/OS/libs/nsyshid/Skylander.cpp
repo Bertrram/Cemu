@@ -835,7 +835,7 @@ namespace nsyshid
 
 		if (requestedSlot >= 0 && requestedSlot < MAX_SKYLANDERS)
 		{
-			if ((m_skylanders[requestedSlot].status & 1) == 0)
+			if (!m_skylanders[requestedSlot].IsOccupied())
 				foundSlot = (uint8)requestedSlot;
 		}
 		else
@@ -843,7 +843,7 @@ namespace nsyshid
 			// mimics spot retaining on the portal
 			for (auto i = 0; i < 16; i++)
 			{
-				if ((m_skylanders[i].status & 1) == 0)
+				if (!m_skylanders[i].IsOccupied())
 				{
 					if (m_skylanders[i].lastId == skySerial)
 					{
@@ -864,26 +864,42 @@ namespace nsyshid
 			auto& skylander = m_skylanders[foundSlot];
 			memcpy(skylander.data.data(), buf, skylander.data.size());
 			skylander.skyFile = std::move(file);
-			skylander.status = Skylander::ADDED;
+			// the status itself changes when the title reads it. Setting it here would let a late write for the figure
+			// that was on the slot before go to this one
 			skylander.queuedStatus.push(Skylander::ADDED);
 			skylander.queuedStatus.push(Skylander::READY);
 			skylander.lastId = skySerial;
+			skylander.saveFailed = false;
+			skylander.blocksWritten = 0;
 		}
 		return foundSlot;
 	}
 
-	bool SkylanderUSB::RemoveSkylander(uint8 skyNum)
+	bool SkylanderUSB::RemoveSkylander(uint8 skyNum, bool* saved)
 	{
 		std::lock_guard lock(m_skyMutex);
 		auto& thesky = m_skylanders[skyNum];
 
-		if (thesky.status & 1)
+		if (thesky.IsOccupied())
 		{
 			thesky.status = 2;
 			thesky.queuedStatus.push(2);
 			thesky.queuedStatus.push(0);
 			thesky.Save();
 			thesky.skyFile.reset();
+			if (saved)
+				*saved = !thesky.saveFailed;
+
+			// tells a figure the title never saved to from one whose progress was lost some other way
+			std::string lastWrite;
+			if (thesky.blocksWritten > 0)
+			{
+				const std::chrono::duration<double> sinceWrite = std::chrono::steady_clock::now() - thesky.lastWrite;
+				lastWrite = fmt::format(", the last {:.1f} s before", sinceWrite.count());
+			}
+			cemuLog_log(LogType::Force, "Skylanders portal: figure off slot {}, {} blocks written by the title{}{}",
+						(uint32)skyNum, thesky.blocksWritten, lastWrite, thesky.saveFailed ? ", not saved" : "");
+			thesky.lateWriteLogged = false;
 			return true;
 		}
 
@@ -895,7 +911,7 @@ namespace nsyshid
 		std::lock_guard lock(m_skyMutex);
 		const auto& skylander = m_skylanders[skyNum];
 
-		if ((skylander.status & 1) == 0)
+		if (!skylander.IsOccupied())
 			return false;
 
 		skyId = uint16(skylander.data[0x11]) << 8 | uint16(skylander.data[0x10]);
@@ -939,11 +955,16 @@ namespace nsyshid
 
 		memcpy(&data[0x1E], &crc, sizeof(crc));
 
-		skyFile->writeData(data.data(), data.size());
+		const bool written = skyFile->writeData(data.data(), data.size()) == (sint32)data.size();
 
 		delete skyFile;
 
-		return true;
+		if (!written)
+		{
+			std::error_code ec;
+			fs::remove(pathName, ec);
+		}
+		return written;
 	}
 
 	void SkylanderUSB::QueryBlock(uint8 skyNum, uint8 block, uint8* replyBuf)
@@ -954,7 +975,7 @@ namespace nsyshid
 
 		replyBuf[0] = 'Q';
 		replyBuf[2] = block;
-		if (skylander.status & 1)
+		if (skylander.IsKnownToTitle())
 		{
 			replyBuf[1] = (0x10 | skyNum);
 			memcpy(replyBuf + 3, skylander.data.data() + (16 * block), 16);
@@ -975,15 +996,22 @@ namespace nsyshid
 		replyBuf[0] = 'W';
 		replyBuf[2] = block;
 
-		if (skylander.status & 1)
+		if (skylander.IsKnownToTitle())
 		{
 			replyBuf[1] = (0x10 | skyNum);
 			memcpy(skylander.data.data() + (block * 16), toWriteBuf, 16);
 			skylander.Save();
+			skylander.blocksWritten++;
+			skylander.lastWrite = std::chrono::steady_clock::now();
 		}
 		else
 		{
 			replyBuf[1] = skyNum;
+			if (!skylander.lateWriteLogged)
+			{
+				skylander.lateWriteLogged = true;
+				cemuLog_log(LogType::Force, "Skylanders portal: the title wrote to slot {} with its figure already off, not saved", (uint32)skyNum);
+			}
 		}
 	}
 
@@ -1000,6 +1028,8 @@ namespace nsyshid
 		}
 		else
 		{
+			// figures go on and off from other threads than the title's
+			std::lock_guard skyLock(m_skyMutex);
 			uint32 status = 0;
 			uint8 active = 0x00;
 			if (m_activated)
@@ -1053,6 +1083,17 @@ namespace nsyshid
 			return;
 
 		skyFile->SetPosition(0);
-		skyFile->writeData(data.data(), data.size());
+		const sint32 written = skyFile->writeData(data.data(), data.size());
+		const bool failed = written != (sint32)data.size();
+		if (failed && !saveFailed)
+		{
+#if BOOST_OS_WINDOWS
+			const uint32 error = GetLastError();
+#else
+			const uint32 error = errno;
+#endif
+			cemuLog_log(LogType::Force, "Skylanders portal: could not save a figure, {} of {} bytes written, error {}", written, data.size(), error);
+		}
+		saveFailed = failed;
 	}
 } // namespace nsyshid
