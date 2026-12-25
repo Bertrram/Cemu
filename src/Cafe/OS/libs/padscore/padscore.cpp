@@ -68,6 +68,7 @@ namespace padscore
 			bool dpd_enabled = true;
 
 			bool disconnectCalled = false;
+			bool connectCalled = false; // and no disconnect since
 
 			BtnRepeat btn_repeat{};
 		} controller_data[InputManager::kMaxWPADControllers] = {};
@@ -729,7 +730,15 @@ namespace padscore
 						controller->m_status = WPADController::ConnectCallbackStatus::None;
 						cemuLog_log(LogType::InputAPI, "Calling WPADConnectCallback({}, {})", i, WPAD_ERR_NONE);
 						PPCCoreCallback(g_padscore.controller_data[i].connectCallback, i, WPAD_ERR_NONE);
+						g_padscore.controller_data[i].connectCalled = true;
 					}
+				}
+				else if (g_padscore.controller_data[i].connectCalled)
+				{
+					// the controller was taken away while the title runs
+					g_padscore.controller_data[i].connectCalled = false;
+					cemuLog_log(LogType::InputAPI, "Calling WPADConnectCallback({}, {})", i, WPAD_ERR_NO_CONTROLLER);
+					PPCCoreCallback(g_padscore.controller_data[i].connectCallback, i, WPAD_ERR_NO_CONTROLLER);
 				}
 			}
 		}

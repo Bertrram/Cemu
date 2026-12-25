@@ -10,6 +10,8 @@
 #include "config/CemuConfig.h"
 #include "Common/FileStream.h"
 #include "Common/socket.h"
+#include "gui/wxgui.h"
+#include "input/InputManager.h"
 #include "util/helpers/helpers.h"
 
 #include <charconv>
@@ -23,8 +25,8 @@
 
 // The protocol is the one RPCS3's Skylanders portal server speaks (rpcs3/Emu/Io/SkylanderPortalIPC.cpp,
 // added in RPCS3 commit dfc486f), so that a launcher drives both emulators the same way:
-// one line per connection, one reply, then the connection is closed. "hello", "create" and "hush" are Cemu's own,
-// and so are the Infinity Base's commands and the Dimensions Toypad's, which all start with "infinity" or "toypad"
+// one line per connection, one reply, then the connection is closed. "hello", "create", "hush" and "controller" are
+// Cemu's own, and so are the Infinity Base's commands and the Dimensions Toypad's, which all start with "infinity" or "toypad"
 // so that none can be taken for the portal's.
 
 namespace nsyshid::SkylanderPortalIPC
@@ -215,6 +217,36 @@ namespace nsyshid::SkylanderPortalIPC
 		return "ok\n";
 	}
 
+	// Players are numbered from 0, as their controller files are
+	static std::string HandleControllerStatus()
+	{
+		std::string reply;
+		for (size_t player = 0; player < InputManager::kMaxController; player++)
+			reply += fmt::format("player{} {}\n", player, InputManager::instance().get_controller(player) ? "connected" : "empty");
+		reply += "ok\n";
+		return reply;
+	}
+
+	// connects the controller in controllerProfiles/controller<player>.xml, as at the start of Cemu, for a player who has
+	// none. The title hears of it as of one turned on during the game
+	static std::string HandleControllerAdd(size_t player)
+	{
+		InputManager& input = InputManager::instance();
+		if (input.get_controller(player))
+			return "error already connected\n";
+		if (!input.load(player))
+			return "error cannot load\n";
+		return "ok\n";
+	}
+
+	// also deletes the player's controller file, as InputManager does for every controller but the GamePad
+	static std::string HandleControllerRemove(size_t player)
+	{
+		if (!InputManager::instance().delete_controller(player))
+			return "error not connected\n";
+		return "ok\n";
+	}
+
 	struct Words
 	{
 		std::string_view first;
@@ -229,6 +261,28 @@ namespace nsyshid::SkylanderPortalIPC
 		if (space == std::string_view::npos)
 			return {line, {}, false};
 		return {line.substr(0, space), line.substr(space + 1), true};
+	}
+
+	static std::string HandleController(std::string_view line)
+	{
+		const Words words = SplitFirstWord(line);
+		if (words.first == "status" && !words.hasRest)
+			return HandleControllerStatus();
+
+		const bool add = words.first == "add";
+		if (!add && words.first != "remove")
+			return "error unknown command\n";
+
+		// player 0 is who the title was started by, and is never changed from here
+		sint64 player;
+		if (!ParseNumber(words.rest, player) || player < 1 || player >= (sint64)InputManager::kMaxController)
+			return "error invalid player\n";
+
+		// the input settings window works on the same controllers, and saves them as it closes
+		if (g_inputConfigWindowHasFocus)
+			return "error input settings are open\n";
+
+		return add ? HandleControllerAdd((size_t)player) : HandleControllerRemove((size_t)player);
 	}
 
 	// the places are numbered as the Emulated USB Devices window lists them, from 0 for the hexagon's play set or power disc
@@ -720,6 +774,9 @@ namespace nsyshid::SkylanderPortalIPC
 				return "error missing argument\n";
 			return HandleHush(arguments);
 		}
+
+		if (command == "controller")
+			return HandleController(arguments);
 
 		if (command == "infinity")
 			return HandleInfinity(arguments);
