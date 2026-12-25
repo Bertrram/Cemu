@@ -57,6 +57,18 @@ bool DSUController::is_connected()
 	return m_provider->is_connected(m_index);
 }
 
+const ControllerState& DSUController::calibrate()
+{
+	if (!m_provider->get_settings().IsOmoioPadServer())
+		return base_type::calibrate();
+
+	// The resting state is known, so it isn't taken from whatever the pad does at this moment: a button held here would
+	// be ignored from then on, and a tilted stick would leave the pad tilted the other way once it is gone
+	m_default_state = ControllerState{};
+	m_is_calibrated = true;
+	return m_default_state;
+}
+
 MotionSample DSUController::get_motion_sample()
 {
 	return m_provider->get_motion_sample(m_index);

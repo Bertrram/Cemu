@@ -6,6 +6,7 @@
 #include "Backend.h"
 
 #include "Common/FileStream.h"
+#include "audio/IAudioAPI.h"
 
 namespace nsyshid
 {
@@ -79,8 +80,8 @@ namespace nsyshid
 			{{20, 0x0000}, "Drobot"},
 			{{20, 0x1801}, "Series 2 Drobot"},
 			{{20, 0x1206}, "LightCore Drobot"},
-			{{21, 0x0000}, "Drill Seargeant"},
-			{{21, 0x1801}, "Series 2 Drill Seargeant"},
+			{{21, 0x0000}, "Drill Sergeant"},
+			{{21, 0x1801}, "Series 2 Drill Sergeant"},
 			{{22, 0x0000}, "Boomer"},
 			{{22, 0x4810}, "Eon's Elite Boomer"},
 			{{23, 0x0000}, "Wrecking Ball"},
@@ -159,9 +160,9 @@ namespace nsyshid
 			{{205, 0x0000}, "Sky Iron Shield"},
 			{{206, 0x0000}, "Winged Boots"},
 			{{207, 0x0000}, "Sparx the Dragonfly"},
-			{{208, 0x0000}, "Dragonfire Cannon"},
+			{{208, 0x1206}, "Dragonfire Cannon"},
 			{{208, 0x1602}, "Golden Dragonfire Cannon"},
-			{{209, 0x0000}, "Scorpion Striker"},
+			{{209, 0x1206}, "Scorpion Striker"},
 			{{210, 0x3002}, "Biter's Bane"},
 			{{210, 0x3008}, "Sorcerous Skull"},
 			{{210, 0x300B}, "Axe of Illusion"},
@@ -221,20 +222,32 @@ namespace nsyshid
 			{{219, 0x301B}, "Beam Scream"},
 			{{220, 0x301E}, "Kaos Trap"},
 			{{220, 0x351F}, "Ultimate Kaos Trap"},
-			{{230, 0x0000}, "Hand of Fate"},
+			{{230, 0x3000}, "Hand of Fate"},
 			{{230, 0x3403}, "Legendary Hand of Fate"},
-			{{231, 0x0000}, "Piggy Bank"},
-			{{232, 0x0000}, "Rocket Ram"},
-			{{233, 0x0000}, "Tiki Speaky"},
+			{{231, 0x3000}, "Piggy Bank"},
+			{{232, 0x3000}, "Rocket Ram"},
+			{{233, 0x3000}, "Tiki Speaky"},
+			// Imaginators' Mystery Chests, from github.com/Texthead1/Skylander-IDs,
+			// README, "Toys For Bob Items/Traps", lines 285 to 289 at commit 04bf6b0
+			// (read 27 October 2026)
+			{{235, 0x5001}, "Bronze Mystery Chest"},
+			{{235, 0x5002}, "Silver Mystery Chest"},
+			{{235, 0x5003}, "Gold Mystery Chest"},
+			{{235, 0x5017}, "Cursed Tiki Temple Mystery Chest"},
+			{{235, 0x5019}, "Lost Imaginite Mines Mystery Chest"},
 			{{300, 0x0000}, "Dragon’s Peak"},
 			{{301, 0x0000}, "Empire of Ice"},
 			{{302, 0x0000}, "Pirate Seas"},
 			{{303, 0x0000}, "Darklight Crypt"},
 			{{304, 0x0000}, "Volcanic Vault"},
-			{{305, 0x0000}, "Mirror of Mystery"},
-			{{306, 0x0000}, "Nightmare Express"},
-			{{307, 0x0000}, "Sunscraper Spire"},
-			{{308, 0x0000}, "Midnight Museum"},
+			{{305, 0x3000}, "Mirror of Mystery"},
+			{{306, 0x3000}, "Nightmare Express"},
+			{{307, 0x3206}, "Sunscraper Spire"},
+			{{308, 0x3206}, "Midnight Museum"},
+			// Imaginators' level pieces, from the same list, "Toys For Bob
+			// Expansions", lines 305 and 306
+			{{310, 0x5000}, "Gryphon Park Observatory"},
+			{{311, 0x5000}, "Enchanted Elven Forest"},
 			{{404, 0x0000}, "Legendary Bash"},
 			{{416, 0x0000}, "Legendary Spyro"},
 			{{419, 0x0000}, "Legendary Trigger Happy"},
@@ -415,15 +428,15 @@ namespace nsyshid
 			{{3013, 0x2206}, "LightCore Grim Creeper"},
 			{{3014, 0x0000}, "Rip Tide"},
 			{{3015, 0x0000}, "Punk Shock"},
-			{{3200, 0x0000}, "Battle Hammer"},
-			{{3201, 0x0000}, "Sky Diamond"},
-			{{3202, 0x0000}, "Platinum Sheep"},
-			{{3203, 0x0000}, "Groove Machine"},
-			{{3204, 0x0000}, "UFO Hat"},
-			{{3300, 0x0000}, "Sheep Wreck Island"},
-			{{3301, 0x0000}, "Tower of Time"},
-			{{3302, 0x0000}, "Fiery Forge"},
-			{{3303, 0x0000}, "Arkeyan Crossbow"},
+			{{3200, 0x2000}, "Battle Hammer"},
+			{{3201, 0x2000}, "Sky Diamond"},
+			{{3202, 0x2000}, "Platinum Sheep"},
+			{{3203, 0x2000}, "Groove Machine"},
+			{{3204, 0x2000}, "UFO Hat"},
+			{{3300, 0x2000}, "Sheep Wreck Island"},
+			{{3301, 0x2000}, "Tower of Time"},
+			{{3302, 0x2206}, "Fiery Forge"},
+			{{3303, 0x2206}, "Arkeyan Crossbow"},
 			{{3220, 0x0000}, "Jet Stream"},
 			{{3221, 0x0000}, "Tomb Buggy"},
 			{{3222, 0x0000}, "Reef Ripper"},
@@ -490,10 +503,10 @@ namespace nsyshid
 			{{3427, 0x0000}, "Nightfall"},
 			{{3428, 0x0000}, "Thrillipede"},
 			{{3428, 0x450D}, "Eggcited Thrillipede"},
-			{{3500, 0x0000}, "Sky Trophy"},
-			{{3501, 0x0000}, "Land Trophy"},
-			{{3502, 0x0000}, "Sea Trophy"},
-			{{3503, 0x0000}, "Kaos Trophy"},
+			{{3500, 0x4000}, "Sky Trophy"},
+			{{3501, 0x4000}, "Land Trophy"},
+			{{3502, 0x4000}, "Sea Trophy"},
+			{{3503, 0x4000}, "Kaos Trophy"},
 	};
 
 	uint16 SkylanderUSB::SkylanderCRC16(uint16 initValue, const uint8* buffer, uint32 size)
@@ -558,6 +571,21 @@ namespace nsyshid
 
 	Device::WriteResult SkylanderPortalDevice::Write(WriteMessage* message)
 	{
+		// What Trap Team plays on the Traptanium Portal's speaker: 32 samples
+		// of 16 bit mono PCM at 8000 Hz in each 64 byte write (Cemu pull
+		// request 1478, commit 4f4412b; Dolphin pull request 11644). Both
+		// emulators' comments call the samples unsigned, but both read them as
+		// signed little endian, as this does (upstream Cemu's Skylander.cpp
+		// line 576; Dolphin's AudioCommon/Mixer.cpp lines 301 to 303 at
+		// 3eb30c7, read 27 October 2026). They are mixed into the TV's sound
+		// (audio/IAudioAPI.cpp)
+		if (message->length == 64)
+		{
+			std::array<sint16, 32> samples;
+			for (size_t i = 0; i < samples.size(); i++)
+				samples[i] = static_cast<sint16>(message->data[i * 2] | (message->data[i * 2 + 1] << 8));
+			PortalSpeaker_PushSamples(samples.data(), samples.size());
+		}
 		message->bytesWritten = message->length;
 		return Device::WriteResult::Success;
 	}
@@ -793,7 +821,7 @@ namespace nsyshid
 		}
 	}
 
-	uint8 SkylanderUSB::LoadSkylander(uint8* buf, std::unique_ptr<FileStream> file)
+	uint8 SkylanderUSB::LoadSkylander(uint8* buf, std::unique_ptr<FileStream> file, sint32 requestedSlot)
 	{
 		std::lock_guard lock(m_skyMutex);
 
@@ -805,20 +833,28 @@ namespace nsyshid
 		}
 		uint8 foundSlot = 0xFF;
 
-		// mimics spot retaining on the portal
-		for (auto i = 0; i < 16; i++)
+		if (requestedSlot >= 0 && requestedSlot < MAX_SKYLANDERS)
 		{
-			if ((m_skylanders[i].status & 1) == 0)
+			if (!m_skylanders[requestedSlot].IsOccupied())
+				foundSlot = (uint8)requestedSlot;
+		}
+		else
+		{
+			// mimics spot retaining on the portal
+			for (auto i = 0; i < 16; i++)
 			{
-				if (m_skylanders[i].lastId == skySerial)
+				if (!m_skylanders[i].IsOccupied())
 				{
-					foundSlot = i;
-					break;
-				}
+					if (m_skylanders[i].lastId == skySerial)
+					{
+						foundSlot = i;
+						break;
+					}
 
-				if (i < foundSlot)
-				{
-					foundSlot = i;
+					if (i < foundSlot)
+					{
+						foundSlot = i;
+					}
 				}
 			}
 		}
@@ -828,30 +864,59 @@ namespace nsyshid
 			auto& skylander = m_skylanders[foundSlot];
 			memcpy(skylander.data.data(), buf, skylander.data.size());
 			skylander.skyFile = std::move(file);
-			skylander.status = Skylander::ADDED;
+			// the status itself changes when the title reads it. Setting it here would let a late write for the figure
+			// that was on the slot before go to this one
 			skylander.queuedStatus.push(Skylander::ADDED);
 			skylander.queuedStatus.push(Skylander::READY);
 			skylander.lastId = skySerial;
+			skylander.saveFailed = false;
+			skylander.blocksWritten = 0;
 		}
 		return foundSlot;
 	}
 
-	bool SkylanderUSB::RemoveSkylander(uint8 skyNum)
+	bool SkylanderUSB::RemoveSkylander(uint8 skyNum, bool* saved)
 	{
 		std::lock_guard lock(m_skyMutex);
 		auto& thesky = m_skylanders[skyNum];
 
-		if (thesky.status & 1)
+		if (thesky.IsOccupied())
 		{
 			thesky.status = 2;
 			thesky.queuedStatus.push(2);
 			thesky.queuedStatus.push(0);
 			thesky.Save();
 			thesky.skyFile.reset();
+			if (saved)
+				*saved = !thesky.saveFailed;
+
+			// tells a figure the title never saved to from one whose progress was lost some other way
+			std::string lastWrite;
+			if (thesky.blocksWritten > 0)
+			{
+				const std::chrono::duration<double> sinceWrite = std::chrono::steady_clock::now() - thesky.lastWrite;
+				lastWrite = fmt::format(", the last {:.1f} s before", sinceWrite.count());
+			}
+			cemuLog_log(LogType::Force, "Skylanders portal: figure off slot {}, {} blocks written by the title{}{}",
+						(uint32)skyNum, thesky.blocksWritten, lastWrite, thesky.saveFailed ? ", not saved" : "");
+			thesky.lateWriteLogged = false;
 			return true;
 		}
 
 		return false;
+	}
+
+	bool SkylanderUSB::GetLoadedSkylander(uint8 skyNum, uint16& skyId, uint16& skyVar)
+	{
+		std::lock_guard lock(m_skyMutex);
+		const auto& skylander = m_skylanders[skyNum];
+
+		if (!skylander.IsOccupied())
+			return false;
+
+		skyId = uint16(skylander.data[0x11]) << 8 | uint16(skylander.data[0x10]);
+		skyVar = uint16(skylander.data[0x1D]) << 8 | uint16(skylander.data[0x1C]);
+		return true;
 	}
 
 	bool SkylanderUSB::CreateSkylander(fs::path pathName, uint16 skyId, uint16 skyVar)
@@ -890,11 +955,16 @@ namespace nsyshid
 
 		memcpy(&data[0x1E], &crc, sizeof(crc));
 
-		skyFile->writeData(data.data(), data.size());
+		const bool written = skyFile->writeData(data.data(), data.size()) == (sint32)data.size();
 
 		delete skyFile;
 
-		return true;
+		if (!written)
+		{
+			std::error_code ec;
+			fs::remove(pathName, ec);
+		}
+		return written;
 	}
 
 	void SkylanderUSB::QueryBlock(uint8 skyNum, uint8 block, uint8* replyBuf)
@@ -905,7 +975,7 @@ namespace nsyshid
 
 		replyBuf[0] = 'Q';
 		replyBuf[2] = block;
-		if (skylander.status & 1)
+		if (skylander.IsKnownToTitle())
 		{
 			replyBuf[1] = (0x10 | skyNum);
 			memcpy(replyBuf + 3, skylander.data.data() + (16 * block), 16);
@@ -926,15 +996,22 @@ namespace nsyshid
 		replyBuf[0] = 'W';
 		replyBuf[2] = block;
 
-		if (skylander.status & 1)
+		if (skylander.IsKnownToTitle())
 		{
 			replyBuf[1] = (0x10 | skyNum);
 			memcpy(skylander.data.data() + (block * 16), toWriteBuf, 16);
 			skylander.Save();
+			skylander.blocksWritten++;
+			skylander.lastWrite = std::chrono::steady_clock::now();
 		}
 		else
 		{
 			replyBuf[1] = skyNum;
+			if (!skylander.lateWriteLogged)
+			{
+				skylander.lateWriteLogged = true;
+				cemuLog_log(LogType::Force, "Skylanders portal: the title wrote to slot {} with its figure already off, not saved", (uint32)skyNum);
+			}
 		}
 	}
 
@@ -951,6 +1028,8 @@ namespace nsyshid
 		}
 		else
 		{
+			// figures go on and off from other threads than the title's
+			std::lock_guard skyLock(m_skyMutex);
 			uint32 status = 0;
 			uint8 active = 0x00;
 			if (m_activated)
@@ -1004,6 +1083,17 @@ namespace nsyshid
 			return;
 
 		skyFile->SetPosition(0);
-		skyFile->writeData(data.data(), data.size());
+		const sint32 written = skyFile->writeData(data.data(), data.size());
+		const bool failed = written != (sint32)data.size();
+		if (failed && !saveFailed)
+		{
+#if BOOST_OS_WINDOWS
+			const uint32 error = GetLastError();
+#else
+			const uint32 error = errno;
+#endif
+			cemuLog_log(LogType::Force, "Skylanders portal: could not save a figure, {} of {} bytes written, error {}", written, data.size(), error);
+		}
+		saveFailed = failed;
 	}
 } // namespace nsyshid

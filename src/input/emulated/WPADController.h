@@ -119,9 +119,12 @@ public:
 	WPADDataFormat get_data_format() const { return m_data_format; }
 	void set_data_format(WPADDataFormat data_format) { m_data_format = data_format; }
 
-	void WPADRead(WPADStatus_t* status);
+	// with ignore_input the status is that of a connected controller at rest
+	void WPADRead(WPADStatus_t* status, bool ignore_input);
 
 	void KPADRead(KPADStatus_t& status, const BtnRepeat& repeat);
+	// for a read while input is ignored: lets go of the buttons the last KPADRead reported
+	void KPADReadAtRest(KPADStatus_t& status);
 	virtual bool is_mpls_attached() { return false; }
 
 	enum class ConnectCallbackStatus

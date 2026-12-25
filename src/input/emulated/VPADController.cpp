@@ -45,6 +45,12 @@ enum ControllerVPADMapping2 : uint32
 	VPAD_REPEAT = 0x80000000,
 };
 
+void VPADController::VPADReadAtRest(VPADStatus_t& status)
+{
+	status.release = m_last_holdvalue;
+	m_last_holdvalue = 0;
+}
+
 void VPADController::VPADRead(VPADStatus_t& status, const BtnRepeat& repeat)
 {
 	controllers_update_states();

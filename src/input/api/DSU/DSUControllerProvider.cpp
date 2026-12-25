@@ -112,7 +112,14 @@ bool DSUControllerProvider::is_connected(uint8_t index) const
 		return false;
 
 	std::scoped_lock lock(m_mutex[index]);
-	return m_state[index].info.state == DsState::Connected;
+	return m_state[index].info.state == DsState::Connected && !is_outdated(m_state[index].last_update);
+}
+
+// Without this a pad whose server has ended or hangs would hold its last buttons and sticks for good.
+// Limited to Omoio's server, since other servers may only send when something changes
+bool DSUControllerProvider::is_outdated(std::chrono::steady_clock::time_point update_time) const
+{
+	return get_settings().IsOmoioPadServer() && std::chrono::steady_clock::now() - update_time > std::chrono::seconds(1);
 }
 
 DSUControllerProvider::ControllerState DSUControllerProvider::get_state(uint8_t index) const
@@ -121,6 +128,8 @@ DSUControllerProvider::ControllerState DSUControllerProvider::get_state(uint8_t 
 		return {};
 
 	std::scoped_lock lock(m_mutex[index]);
+	if (is_outdated(m_state[index].last_data_update))
+		return {};
 	return m_state[index];
 }
 
@@ -130,6 +139,8 @@ DSUControllerProvider::ControllerState DSUControllerProvider::get_prev_state(uin
 		return {};
 
 	std::scoped_lock lock(m_mutex[index]);
+	if (is_outdated(m_state[index].last_data_update))
+		return {};
 	return m_prev_state[index];
 }
 
@@ -230,6 +241,7 @@ void DSUControllerProvider::request_pad_data(uint8_t index)
 	if (index >= kMaxClients)
 		return;
 
+	m_data_requested[index] = true;
 	auto msg = std::make_unique<DataRequest>(m_uid, index);
 
 	std::scoped_lock lock(m_writer_mutex);
@@ -237,11 +249,38 @@ void DSUControllerProvider::request_pad_data(uint8_t index)
 	m_writer_cond.notify_one();
 }
 
+// Data is otherwise only asked for again when a packet arrives, so a server that was restarted, or has forgotten us while
+// it hung, would never hear from us again
+void DSUControllerProvider::renew_silent_requests()
+{
+	if (!get_settings().IsOmoioPadServer())
+		return;
+
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_last_renewal < std::chrono::milliseconds(500))
+		return;
+	m_last_renewal = now;
+
+	for (uint8_t i = 0; i < kMaxClients; ++i)
+	{
+		if (!m_data_requested[i])
+			continue;
+
+		std::unique_lock lock(m_mutex[i]);
+		const bool silent = is_outdated(m_state[i].last_data_update);
+		lock.unlock();
+		if (silent)
+			request_pad_data(i);
+	}
+}
+
 MotionSample DSUControllerProvider::get_motion_sample(uint8_t index) const
 {
 	if (index >= kMaxClients)
 		return MotionSample();
 	std::scoped_lock lock(m_mutex[index]);
+	if (is_outdated(m_state[index].last_data_update))
+		return MotionSample();
 	return m_state[index].motion_sample;
 }
 
@@ -252,6 +291,8 @@ void DSUControllerProvider::reader_thread()
 	bool first_read = true;
 	while (m_running.load(std::memory_order_relaxed))
 	{
+		renew_silent_requests();
+
 		ServerMessage* msg;
 		//try
 		//{
@@ -264,6 +305,10 @@ void DSUControllerProvider::reader_thread()
 #ifdef DEBUG_DSU_CLIENT
 				printf(" DSUControllerProvider::ReaderThread: exception %s\n", ec.what());
 #endif
+
+			// nothing arrived within the receive timeout, which was wait enough
+			if (ec == boost::asio::error::timed_out)
+				continue;
 
 			// there's probably no server listening on the given address:port
 			if (first_read) // workaroud: first read always fails?
@@ -281,6 +326,11 @@ void DSUControllerProvider::reader_thread()
 #endif
 
 		if (len < sizeof(ServerMessage)) // cant be a valid message
+			continue;
+
+		// Only the server we asked may answer. Another server can be on a machine with several addresses, and answer from
+		// a different one than it was asked on
+		if (get_settings().IsOmoioPadServer() && sender_endpoint != m_receiver_endpoint)
 			continue;
 
 		msg = (ServerMessage*)recv_buf.data();
@@ -336,6 +386,8 @@ void DSUControllerProvider::reader_thread()
 				}
 
 				index = info->GetIndex();
+				if (index >= kMaxClients)
+					continue;
 #ifdef DEBUG_DSU_CLIENT
 			printf(" DSUControllerProvider::ReaderThread: received PortInfo for index %d\n", index);
 #endif
@@ -359,6 +411,8 @@ void DSUControllerProvider::reader_thread()
 				}
 
 				index = rsp->GetIndex();
+				if (index >= kMaxClients)
+					continue;
 #ifdef DEBUG_DSU_CLIENT
 			printf(" DSUControllerProvider::ReaderThread: received DataResponse for index %d\n", index);
 #endif
@@ -456,5 +510,6 @@ DSUControllerProvider::ControllerState& DSUControllerProvider::ControllerState::
 {
 	this->operator=(static_cast<const PortInfo&>(data_response));
 	data = data_response.GetData();
+	last_data_update = last_update;
 	return *this;
 }
