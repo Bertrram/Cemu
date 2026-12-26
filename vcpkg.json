@@ -1,7 +1,7 @@
 {
   "name": "cemu",
   "version-string": "1.0",
-  "builtin-baseline": "a4275b7eee79fb24ec2e135481ef5fce8b41c339",
+  "builtin-baseline": "f116e96adc14724101579838bd227b6ebb766d4a",
   "dependencies": [
     "pugixml",
     "zlib",
@@ -11,22 +11,25 @@
       "default-features": false
     },
     "rapidjson",
-    "sdl2",
+    {
+      "name": "sdl3",
+      "default-features": false,
+      "features": ["libusb"]
+    },
     "boost-tokenizer",
     "boost-container",
     "boost-program-options",
     "boost-nowide",
     "boost-algorithm",
-    "boost-functional",
     "boost-optional",
     "boost-signals2",
-    "boost-asio",
     "boost-ptr-container",
-    "boost-property-tree",
     "boost-static-string",
     "boost-random",
-    "fmt",
-    "hidapi",
+    {
+      "name": "fmt",
+      "version>=": "12.1.0"
+    },
     "libpng",
     "glm",
     {
@@ -36,13 +39,18 @@
     "zstd",
     {
       "name": "wxwidgets",
-      "default-features": false
+      "default-features": false,
+      "features": [
+        "debug-support"
+      ]
     },
     "openssl",
     {
       "name": "curl",
       "default-features": false,
-      "features": [ "openssl" ]
+      "features": [
+        "openssl"
+      ]
     },
     {
       "name": "dbus",
@@ -52,14 +60,20 @@
     {
       "name": "tiff",
       "default-features": false,
-      "features": ["jpeg", "zip"]
+      "features": [
+        "zip"
+      ]
     },
     "libusb"
   ],
   "overrides": [
     {
-      "name": "sdl2",
-      "version": "2.30.3"
+      "name": "glslang",
+      "version": "15.1.0"
+    },
+    {
+      "name": "wxwidgets",
+      "version": "3.3.3"
     }
   ]
 }

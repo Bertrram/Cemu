@@ -213,7 +213,6 @@ namespace GX2
 
 	void GX2SetViewportReg(GX2ViewportReg* viewportReg)
 	{
-		GX2::GX2WriteGather_checkAndInsertWrapAroundMark();
 		GX2ReserveCmdSpace(2 + 6);
 
 		gx2WriteGather_submit(pm4HeaderType3(IT_SET_CONTEXT_REG, 1 + 6),
@@ -649,6 +648,7 @@ namespace GX2
 		else
 		{
 			// legacy style
+			GX2ReserveCmdSpace(3);
 			gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_SPECIAL_STATE, 2));
 			gx2WriteGather_submitU32AsBE((uint32)stateId); // state id
 			gx2WriteGather_submitU32AsBE(isEnabled); // enable/disable bool

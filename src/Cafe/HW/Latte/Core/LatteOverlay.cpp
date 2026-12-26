@@ -1,11 +1,10 @@
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
-#include "gui/guiWrapper.h"
-
-#include "config/CemuConfig.h"
-
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "Cafe/Account/Account.h"
+#include "config/CemuConfig.h"
 #include "config/ActiveSettings.h"
+#include "WindowSystem.h"
 
 #include <imgui.h>
 #include "resource/IconsFontAwesome5.h"
@@ -36,6 +35,8 @@ struct OverlayStats
 
 extern std::atomic_int g_compiled_shaders_total;
 extern std::atomic_int g_compiled_shaders_async;
+extern std::atomic_int g_shaderStateCacheSetCount;
+extern std::atomic_int g_shaderStateCacheSetAuxCount;
 
 std::atomic_int g_compiling_pipelines;
 std::atomic_int g_compiling_pipelines_async;
@@ -111,6 +112,7 @@ void LatteOverlay_renderOverlay(ImVec2& position, ImVec2& pivot, sint32 directio
 				// general debug info
 				ImGui::Text("--- Debug info ---");
 				ImGui::Text("IndexUploadPerFrame: %dKB", (performanceMonitor.stats.indexDataUploadPerFrame+1023)/1024);
+				ImGui::Text("SHCSets: %d / %d", g_shaderStateCacheSetCount.load(), g_shaderStateCacheSetAuxCount.load());
 				// backend specific info
 				g_renderer->AppendOverlayDebugInfo();
 			}
@@ -432,8 +434,15 @@ void LatteOverlay_RenderNotifications(ImVec2& position, ImVec2& pivot, sint32 di
 		}
 	}
 
-	// misc notifications
-	static std::vector< std::pair<std::string, std::chrono::steady_clock::time_point> > s_misc_notifications;
+	// misc notifications, each in its own window since an auto-resized window lags a frame behind its content
+	struct MiscNotification
+	{
+		uint32 id;
+		std::string text;
+		std::chrono::steady_clock::time_point expires;
+	};
+	static std::vector<MiscNotification> s_misc_notifications;
+	static uint32 s_misc_notification_id = 0;
 
 	std::unique_lock misc_lock(g_notification_mutex);
 	if (!g_notifications.empty())
@@ -442,29 +451,23 @@ void LatteOverlay_RenderNotifications(ImVec2& position, ImVec2& pivot, sint32 di
 
 		for (const auto& entry : g_notifications)
 		{
-			s_misc_notifications.emplace_back(entry.first, tick + std::chrono::milliseconds(entry.second));
+			s_misc_notifications.push_back({s_misc_notification_id++, entry.first, tick + std::chrono::milliseconds(entry.second)});
 		}
 
 		g_notifications.clear();
 	}
 	misc_lock.unlock();
 
-	if (!s_misc_notifications.empty())
+	const auto tick = tick_cached();
+	std::erase_if(s_misc_notifications, [tick](const MiscNotification& notification) { return tick >= notification.expires; });
+	for (const auto& notification : s_misc_notifications)
 	{
 		ImGui::SetNextWindowPos(position, ImGuiCond_Always, pivot);
 		ImGui::SetNextWindowBgAlpha(kBackgroundAlpha);
-		if (ImGui::Begin("Misc notifications", nullptr, kPopupFlags))
+		// window names are reused long after their notification is gone, imgui sizes a reappearing window from scratch
+		if (ImGui::Begin(fmt::format("Misc notification {}", notification.id % 32).c_str(), nullptr, kPopupFlags))
 		{
-			const auto tick = tick_cached();
-			for (auto it = s_misc_notifications.cbegin(); it != s_misc_notifications.cend();)
-			{
-				ImGui::TextUnformatted(it->first.c_str(), it->first.c_str() + it->first.size());
-				if (tick >= it->second)
-					it = s_misc_notifications.erase(it);
-				else
-					++it;
-			}
-
+			ImGui::TextUnformatted(notification.text.c_str(), notification.text.c_str() + notification.text.size());
 			position.y += (ImGui::GetWindowSize().y + 10.0f) * direction;
 		}
 		ImGui::End();
@@ -519,17 +522,17 @@ void LatteOverlay_render(bool pad_view)
 		return;
 
 	sint32 w = 0, h = 0;
-	if (pad_view && gui_isPadWindowOpen())
-		gui_getPadWindowPhysSize(w, h);
+	if (pad_view && WindowSystem::IsPadWindowOpen())
+		WindowSystem::GetPadWindowPhysSize(w, h);
 	else
-		gui_getWindowPhysSize(w, h);
+		WindowSystem::GetWindowPhysSize(w, h);
 
 	if (w == 0 || h == 0)
 		return;
 
 	const Vector2f window_size{ (float)w,(float)h };
 
-	float fontDPIScale = !pad_view ? gui_getWindowDPIScale() : gui_getPadDPIScale();
+	float fontDPIScale = !pad_view ? WindowSystem::GetWindowDPIScale() : WindowSystem::GetPadDPIScale();
 
 	float overlayFontSize = 14.0f * (float)config.overlay.text_scale / 100.0f * fontDPIScale;
 

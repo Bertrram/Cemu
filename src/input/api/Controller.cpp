@@ -1,10 +1,23 @@
 #include "input/api/Controller.h"
-
-#include "gui/guiWrapper.h"
+#include "config/CemuConfig.h"
+#include "WindowSystem.h"
 
 ControllerBase::ControllerBase(std::string_view uuid, std::string_view display_name)
 	: m_uuid{uuid}, m_display_name{display_name}
 {
+}
+
+inline void apply_axis_button(ControllerButtonState& buttons, const glm::vec2& axis, int flag)
+{
+	if (axis.x < -ControllerState::kAxisThreshold)
+		buttons.SetButtonState(flag + (kAxisXN - kAxisXP), true);
+	else if (axis.x > ControllerState::kAxisThreshold)
+		buttons.SetButtonState(flag, true);
+
+	if (axis.y < -ControllerState::kAxisThreshold)
+		buttons.SetButtonState(flag + 1 + (kAxisXN - kAxisXP), true);
+	else if (axis.y > ControllerState::kAxisThreshold)
+		buttons.SetButtonState(flag + 1, true);
 }
 
 const ControllerState& ControllerBase::update_state()
@@ -17,30 +30,14 @@ const ControllerState& ControllerBase::update_state()
 	// ignore default buttons
 	result.buttons.UnsetButtons(m_default_state.buttons);
 	// apply deadzone and range and ignore default axis values
-	apply_axis_setting(result.axis, m_default_state.axis, m_settings.axis);
-	apply_axis_setting(result.rotation, m_default_state.rotation, m_settings.rotation);
-	apply_axis_setting(result.trigger, m_default_state.trigger, m_settings.trigger);
+	auto settings = get_settings();
+	apply_axis_setting(result.axis, m_default_state.axis, settings.axis);
+	apply_axis_setting(result.rotation, m_default_state.rotation, settings.rotation);
+	apply_axis_setting(result.trigger, m_default_state.trigger, settings.trigger);
 
-#define APPLY_AXIS_BUTTON(_axis_, _flag_) \
-	if (result._axis_.x < -ControllerState::kAxisThreshold) \
-		result.buttons.SetButtonState((_flag_) + (kAxisXN - kAxisXP), true); \
-	else if (result._axis_.x > ControllerState::kAxisThreshold) \
-		result.buttons.SetButtonState((_flag_), true); \
-	if (result._axis_.y < -ControllerState::kAxisThreshold) \
-		result.buttons.SetButtonState((_flag_) + 1 + (kAxisXN - kAxisXP), true); \
-	else if (result._axis_.y > ControllerState::kAxisThreshold) \
-		result.buttons.SetButtonState((_flag_) + 1, true);
-
-	if (result.axis.x < -ControllerState::kAxisThreshold) 
-		result.buttons.SetButtonState((kAxisXP) + (kAxisXN - kAxisXP), true);
-	else if (result.axis.x > ControllerState::kAxisThreshold) 
-		result.buttons.SetButtonState((kAxisXP), true);
-	if (result.axis.y < -ControllerState::kAxisThreshold) 
-		result.buttons.SetButtonState((kAxisXP) + 1 + (kAxisXN - kAxisXP), true);
-	else if (result.axis.y > ControllerState::kAxisThreshold) 
-		result.buttons.SetButtonState((kAxisXP) + 1, true);
-	APPLY_AXIS_BUTTON(rotation, kRotationXP);
-	APPLY_AXIS_BUTTON(trigger, kTriggerXP);
+	apply_axis_button(result.buttons, result.axis, kAxisXP);
+	apply_axis_button(result.buttons, result.rotation, kRotationXP);
+	apply_axis_button(result.buttons, result.trigger, kTriggerXP);
 
 	/*
 // positive values
@@ -64,8 +61,7 @@ const ControllerState& ControllerBase::update_state()
 	kTriggerYN,
 	 */
 
-
-#undef APPLY_AXIS_BUTTON
+	WindowSystem::CaptureInput(result, m_last_state);
 
 	m_last_state = std::move(result);
 	return m_last_state;
@@ -126,34 +122,37 @@ bool ControllerBase::operator==(const ControllerBase& c) const
 
 float ControllerBase::get_axis_value(uint64 button) const
 {
-	if (m_last_state.buttons.GetButtonState(button))
+	if (button <= kButtonNoneAxisMAX || !has_axis())
+		return m_last_state.buttons.GetButtonState(button) ? 1.0f : 0.0f;
+
+	switch (button)
 	{
-		if (button <= kButtonNoneAxisMAX || !has_axis())
-			return 1.0f;
+	case kAxisXP:
+		return std::max(0.0f, m_last_state.axis.x);
+	case kAxisXN:
+		return std::max(0.0f, -m_last_state.axis.x);
+	case kAxisYP:
+		return std::max(0.0f, m_last_state.axis.y);
+	case kAxisYN:
+		return std::max(0.0f, -m_last_state.axis.y);
 
-		switch (button)
-		{
-		case kAxisXP:
-		case kAxisXN:
-			return std::abs(m_last_state.axis.x);
-		case kAxisYP:
-		case kAxisYN:
-			return std::abs(m_last_state.axis.y);
+	case kRotationXP:
+		return std::max(0.0f, m_last_state.rotation.x);
+	case kRotationXN:
+		return std::max(0.0f, -m_last_state.rotation.x);
+	case kRotationYP:
+		return std::max(0.0f, m_last_state.rotation.y);
+	case kRotationYN:
+		return std::max(0.0f, -m_last_state.rotation.y);
 
-		case kRotationXP:
-		case kRotationXN:
-			return std::abs(m_last_state.rotation.x);
-		case kRotationYP:
-		case kRotationYN:
-			return std::abs(m_last_state.rotation.y);
-
-		case kTriggerXP:
-		case kTriggerXN:
-			return std::abs(m_last_state.trigger.x);
-		case kTriggerYP:
-		case kTriggerYN:
-			return std::abs(m_last_state.trigger.y);
-		}
+	case kTriggerXP:
+		return std::max(0.0f, m_last_state.trigger.x);
+	case kTriggerXN:
+		return std::max(0.0f, -m_last_state.trigger.x);
+	case kTriggerYP:
+		return std::max(0.0f, m_last_state.trigger.y);
+	case kTriggerYN:
+		return std::max(0.0f, -m_last_state.trigger.y);
 	}
 
 	return 0;
@@ -197,7 +196,6 @@ std::string ControllerBase::get_button_name(uint64 button) const
 	case kTriggerXN: return "X-Trigger-";
 	case kTriggerYN: return "y-Trigger-";
 	}
-
 
 	return fmt::format("Button {}", (uint64)button);
 }

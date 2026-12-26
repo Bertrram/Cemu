@@ -10,9 +10,9 @@
 #include "config/CemuConfig.h"
 #include "Common/FileStream.h"
 #include "Common/socket.h"
-#include "gui/wxgui.h"
 #include "input/InputManager.h"
 #include "util/helpers/helpers.h"
+#include "WindowSystem.h"
 
 #include <charconv>
 
@@ -279,7 +279,7 @@ namespace nsyshid::SkylanderPortalIPC
 			return "error invalid player\n";
 
 		// the input settings window works on the same controllers, and saves them as it closes
-		if (g_inputConfigWindowHasFocus)
+		if (WindowSystem::InputConfigWindowHasFocus())
 			return "error input settings are open\n";
 
 		return add ? HandleControllerAdd((size_t)player) : HandleControllerRemove((size_t)player);

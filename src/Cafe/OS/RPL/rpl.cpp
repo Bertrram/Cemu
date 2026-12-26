@@ -1,20 +1,19 @@
+#include <zlib.h>
+
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/Filesystem/fsc.h"
 #include "Cafe/OS/RPL/rpl.h"
 #include "Cafe/OS/RPL/rpl_structs.h"
 #include "Cafe/OS/RPL/rpl_symbol_storage.h"
-#include "util/VirtualHeap/VirtualHeap.h"
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
 #include "Cafe/HW/Espresso/Debugger/Debugger.h"
 #include "Cafe/GraphicPack/GraphicPack2.h"
 #include "util/ChunkedHeap/ChunkedHeap.h"
 
-#include <zlib.h>
-
 #include "util/crypto/crc32.h"
 #include "config/ActiveSettings.h"
 #include "Cafe/OS/libs/coreinit/coreinit_DynLoad.h"
-#include "gui/guiWrapper.h"
+#include "COSModule.h"
 
 class PPCCodeHeap : public VHeap
 {
@@ -41,10 +40,8 @@ PPCCodeHeap rplLoaderHeap_codeArea2(nullptr, MEMORY_CODEAREA_SIZE);
 
 ChunkedFlatAllocator<64 * 1024> g_heapTrampolineArea;
 
-std::vector<RPLDependency*> rplDependencyList;
-
-RPLModule* rplModuleList[256];
-sint32 rplModuleCount = 0;
+std::vector<RPLDependency*> s_rplDependencyList;
+std::vector<RPLModule*> s_rplModuleList;
 
 bool rplLoader_applicationHasMemoryControl = false;
 uint32 rplLoader_maxCodeAddress = 0; // highest used code address
@@ -75,8 +72,8 @@ struct RPLRegionMappingTable
 #define RPL_MAPPING_REGION_TEXT			2
 #define RPL_MAPPING_REGION_TEMP			3
 
-void RPLLoader_UnloadModule(RPLModule* rpl);
-void RPLLoader_RemoveDependency(const char* name);
+void RPLLoader_UnloadModule(RPLDependency* rplDependency, bool skipPPCCalls);
+void RPLLoader_RemoveDependency(std::string_view name);
 
 uint8* RPLLoader_AllocateTrampolineCodeSpace(RPLModule* rplLoaderContext, sint32 size)
 {	
@@ -182,6 +179,11 @@ void RPLLoader_FreeWorkarea(void* allocAddr)
 
 bool RPLLoader_CheckBounds(RPLModule* rplLoaderContext, uint32 offset, uint32 size)
 {
+	if (offset > 1024*1024*500 || size > 1024*1024*500) // reject excessively large offset or size values (must be <=500MB each)
+	{
+		cemuLog_log(LogType::Force, "RPLLoader: Failed a bounds check. Offset = {:0x} Size = {:0x}", offset, size);
+		return false;
+	}
 	if ((offset + size) > rplLoaderContext->RPLRawData.size_bytes())
 		return false;
 	return true;
@@ -189,8 +191,10 @@ bool RPLLoader_CheckBounds(RPLModule* rplLoaderContext, uint32 offset, uint32 si
 
 bool RPLLoader_ProcessHeaders(std::string_view moduleName, uint8* rplData, uint32 rplSize, RPLModule** rplLoaderContextOut)
 {
-	rplHeaderNew_t* rplHeader = (rplHeaderNew_t*)rplData;
+	RPLFileHeader* rplHeader = (RPLFileHeader*)rplData;
 	*rplLoaderContextOut = nullptr;
+	if (rplSize < sizeof(RPLFileHeader))
+		return false;
 	if (rplHeader->version04 != 0x01)
 		return false;
 	if (rplHeader->ukn05 != 0x02)
@@ -208,46 +212,51 @@ bool RPLLoader_ProcessHeaders(std::string_view moduleName, uint8* rplData, uint3
 	if (rplHeader->sectionTableEntryCount < 2)
 		return false; // RPL must end with two sections: CRCS + FILEINFO
 	// setup RPL info struct
-	RPLModule* rplLoaderContext = new RPLModule();
+	std::unique_ptr<RPLModule> rplLoaderContext = std::make_unique<RPLModule>();
 	rplLoaderContext->RPLRawData = std::span<uint8>(rplData, rplSize);
 	rplLoaderContext->heapTrampolineArea.setBaseAllocator(&rplLoaderHeap_lowerAreaCodeMem2);
 	// load section table
-	if ((uint32)rplHeader->sectionTableEntrySize != sizeof(rplSectionEntryNew_t))
-		assert_dbg();
+	cemu_assert(rplHeader->sectionTableEntrySize == sizeof(RPLFileSectionEntry)); // unsupported entry size
 	sint32 sectionCount = (sint32)rplHeader->sectionTableEntryCount;
+	cemu_assert(sectionCount >= 0);
 	sint32 sectionTableSize = (sint32)rplHeader->sectionTableEntrySize * sectionCount;
-	rplLoaderContext->sectionTablePtr = (rplSectionEntryNew_t*)malloc(sectionTableSize);
-	memcpy(rplLoaderContext->sectionTablePtr, rplData + (uint32)(rplHeader->sectionTableOffset), sectionTableSize);
+	if (!RPLLoader_CheckBounds(rplLoaderContext.get(), (uint32)(rplHeader->sectionTableOffset), sectionTableSize))
+	{
+		cemuLog_logDebug(LogType::Force, "RPLLoader: Section table out of bounds");
+		return false;
+	}
+	rplLoaderContext->sectionTable.resize(sectionCount);
+	std::memcpy(rplLoaderContext->sectionTable.data(), rplData + (uint32)(rplHeader->sectionTableOffset), sectionTableSize);
 	// copy rpl header
-	memcpy(&rplLoaderContext->rplHeader, rplHeader, sizeof(rplHeaderNew_t));
+	memcpy(&rplLoaderContext->rplHeader, rplHeader, sizeof(RPLFileHeader));
 	// verify that section n-1 is FILEINFO
-	rplSectionEntryNew_t* fileinfoSection = rplLoaderContext->sectionTablePtr + ((uint32)rplLoaderContext->rplHeader.sectionTableEntryCount - 1);
-	if (fileinfoSection->fileOffset == 0 || (uint32)fileinfoSection->fileOffset >= rplSize || (uint32)fileinfoSection->type != SHT_RPL_FILEINFO)
+	RPLFileSectionEntry& fileinfoSection = rplLoaderContext->sectionTable[rplLoaderContext->sectionTable.size() - 1];
+	if (fileinfoSection.fileOffset == 0 || fileinfoSection.fileOffset >= rplSize || (uint32)fileinfoSection.type != SHT_RPL_FILEINFO)
 	{
 		cemuLog_logDebug(LogType::Force, "RPLLoader: Last section not FILEINFO");
+		return false;
 	}
 	// verify that section n-2 is CRCs
-	rplSectionEntryNew_t* crcSection = rplLoaderContext->sectionTablePtr + ((uint32)rplLoaderContext->rplHeader.sectionTableEntryCount - 2);
-	if (crcSection->fileOffset == 0 || (uint32)crcSection->fileOffset >= rplSize || (uint32)crcSection->type != SHT_RPL_CRCS)
+	RPLFileSectionEntry& crcSection = rplLoaderContext->sectionTable[rplLoaderContext->sectionTable.size() - 2];
+	if (crcSection.fileOffset == 0 || crcSection.fileOffset >= rplSize || (uint32)crcSection.type != SHT_RPL_CRCS)
 	{
 		cemuLog_logDebug(LogType::Force, "RPLLoader: The section before FILEINFO must be CRCs");
 	}
 	// load FILEINFO section
-	if (fileinfoSection->sectionSize < sizeof(RPLFileInfoData))
+	if (fileinfoSection.sectionSize < sizeof(RPLFileInfoData))
 	{
 		cemuLog_log(LogType::Force, "RPLLoader: FILEINFO section size is below expected size");
-		delete rplLoaderContext;
 		return false;
 	}
 
 	// read RPL mapping info
-	uint8* fileInfoRawPtr = (uint8*)(rplData + fileinfoSection->fileOffset);
-	if (((uint64)fileinfoSection->fileOffset+fileinfoSection->sectionSize) > (uint64)rplSize)
+	uint8* fileInfoRawPtr = (uint8*)(rplData + fileinfoSection.fileOffset);
+	if (((uint64)fileinfoSection.fileOffset+fileinfoSection.sectionSize) > (uint64)rplSize)
 	{
 		cemuLog_log(LogType::Force, "RPLLoader: FILEINFO section outside of RPL file bounds");
 		return false;
 	}
-	rplLoaderContext->sectionData_fileInfo.resize(fileinfoSection->sectionSize);
+	rplLoaderContext->sectionData_fileInfo.resize(fileinfoSection.sectionSize);
 	memcpy(rplLoaderContext->sectionData_fileInfo.data(), fileInfoRawPtr, rplLoaderContext->sectionData_fileInfo.size());
 
 	RPLFileInfoData* fileInfoPtr = (RPLFileInfoData*)rplLoaderContext->sectionData_fileInfo.data();
@@ -267,38 +276,48 @@ bool RPLLoader_ProcessHeaders(std::string_view moduleName, uint8* rplData, uint3
 	rplLoaderContext->fileInfo.tlsModuleIndex = fileInfoPtr->tlsModuleIndex;
 	rplLoaderContext->fileInfo.sdataBase1 = fileInfoPtr->sdataBase1;
 	rplLoaderContext->fileInfo.sdataBase2 = fileInfoPtr->sdataBase2;
+	rplLoaderContext->fileInfo.flags = fileInfoPtr->flags;
 
 	// init section address table
-	rplLoaderContext->sectionAddressTable2.resize(sectionCount);
+	rplLoaderContext->sectionAddressTable.resize(sectionCount);
 	// init modulename
-	rplLoaderContext->moduleName2.assign(moduleName);
-	// convert modulename to lower-case
-	for(auto& c : rplLoaderContext->moduleName2)
-		c = _ansiToLower(c);
+	rplLoaderContext->moduleName.assign(moduleName);
+
+	std::string fileName{moduleName};
+	fileName.append(rplLoaderContext->IsRPX() ? ".rpx" : ".rpl");
+
+	// allocate modulename in PPC memory
+	rplLoaderContext->ppcName = OSAllocFromSystem(fileName.size() + 1, 4);
+	memcpy(rplLoaderContext->ppcName.GetPtr(), fileName.data(), fileName.size() + 1);
 
 	// load CRC section
 	uint32 crcTableExpectedSize = sectionCount * sizeof(uint32be);
-	if (!RPLLoader_CheckBounds(rplLoaderContext, crcSection->fileOffset, crcTableExpectedSize))
+	if (!RPLLoader_CheckBounds(rplLoaderContext.get(), crcSection.fileOffset, crcTableExpectedSize))
 	{
 		cemuLog_log(LogType::Force, "RPLLoader: CRC section outside of RPL file bounds");
-		crcSection->sectionSize = 0;
+		crcSection.sectionSize = 0;
 	}
-	else if (crcSection->sectionSize < crcTableExpectedSize)
+	else if (crcSection.sectionSize < crcTableExpectedSize)
 	{
-		cemuLog_log(LogType::Force, "RPLLoader: CRC section size (0x{:x}) less than required (0x{:x})", (uint32)crcSection->sectionSize, crcTableExpectedSize);
+		cemuLog_log(LogType::Force, "RPLLoader: CRC section size (0x{:x}) less than required (0x{:x})", (uint32)crcSection.sectionSize, crcTableExpectedSize);
 	}
-	else if (crcSection->sectionSize != crcTableExpectedSize)
+	else if (crcSection.sectionSize != crcTableExpectedSize)
 	{
-		cemuLog_log(LogType::Force, "RPLLoader: CRC section size (0x{:x}) does not match expected size (0x{:x})", (uint32)crcSection->sectionSize, crcTableExpectedSize);
+		cemuLog_log(LogType::Force, "RPLLoader: CRC section size (0x{:x}) does not match expected size (0x{:x})", (uint32)crcSection.sectionSize, crcTableExpectedSize);
 	}
 
-	uint32 crcActualSectionCount = crcSection->sectionSize / sizeof(uint32); // how many CRCs are actually stored
+	uint32 storedCRCCount = crcSection.sectionSize / sizeof(uint32); // how many CRCs are actually stored
+	if (storedCRCCount != sectionCount)
+	{
+		cemuLog_log(LogType::Force, "RPL stores a different amount of section CRCs than it has sections");
+		storedCRCCount = std::min<uint32>(storedCRCCount, sectionCount);
+	}
 
 	rplLoaderContext->crcTable.resize(sectionCount);
-	if (crcActualSectionCount > 0)
+	if (storedCRCCount > 0)
 	{
-		uint32be* crcTableData = (uint32be*)(rplData + crcSection->fileOffset);
-		for (uint32 i = 0; i < crcActualSectionCount; i++)
+		uint32be* crcTableData = (uint32be*)(rplData + crcSection.fileOffset);
+		for (uint32 i = 0; i < storedCRCCount; i++)
 			rplLoaderContext->crcTable[i] = crcTableData[i];
 	}
 
@@ -310,11 +329,11 @@ bool RPLLoader_ProcessHeaders(std::string_view moduleName, uint8* rplData, uint3
 		cemuLog_log(LogType::Force, "RPLLoader: FILEINFO section has CRC mismatch - Calculated: {:08x} Actual: {:08x}", crcCalcFileinfo, crcFileinfo);
 	}
 
-	rplLoaderContext->sectionAddressTable2[sectionCount - 1].ptr = rplLoaderContext->sectionData_fileInfo.data();
-	rplLoaderContext->sectionAddressTable2[sectionCount - 2].ptr = nullptr;// rplLoaderContext->crcTablePtr;
+	rplLoaderContext->sectionAddressTable[sectionCount - 1].ptr = rplLoaderContext->sectionData_fileInfo.data();
+	rplLoaderContext->sectionAddressTable[sectionCount - 2].ptr = nullptr;// rplLoaderContext->crcTablePtr;
 
 	// set output
-	*rplLoaderContextOut = rplLoaderContext;
+	*rplLoaderContextOut = rplLoaderContext.release();
 	return true;
 }
 
@@ -324,22 +343,20 @@ public:
 	std::vector<uint8> sectionData;
 };
 
-rplSectionEntryNew_t* RPLLoader_GetSection(RPLModule* rplLoaderContext, sint32 sectionIndex)
+RPLFileSectionEntry* RPLLoader_GetSection(RPLModule* rplLoaderContext, sint32 sectionIndex)
 {
-	sint32 sectionCount = rplLoaderContext->rplHeader.sectionTableEntryCount;
-	if (sectionIndex < 0 || sectionIndex >= sectionCount)
+	if (sectionIndex < 0 || sectionIndex >= (sint32)rplLoaderContext->sectionTable.size())
 	{
 		cemuLog_log(LogType::Force, "RPLLoader: Section index out of bounds");
 		rplLoaderContext->hasError = true;
 		return nullptr;
 	}
-	rplSectionEntryNew_t* section = rplLoaderContext->sectionTablePtr + sectionIndex;
-	return section;
+	return &rplLoaderContext->sectionTable[sectionIndex];
 }
 
 RPLUncompressedSection* RPLLoader_LoadUncompressedSection(RPLModule* rplLoaderContext, sint32 sectionIndex)
 {
-	const rplSectionEntryNew_t* section = RPLLoader_GetSection(rplLoaderContext, sectionIndex);
+	const RPLFileSectionEntry* section = RPLLoader_GetSection(rplLoaderContext, sectionIndex);
 	if (section == nullptr)
 		return nullptr;
 
@@ -417,7 +434,7 @@ RPLUncompressedSection* RPLLoader_LoadUncompressedSection(RPLModule* rplLoaderCo
 
 bool RPLLoader_LoadSingleSection(RPLModule* rplLoaderContext, sint32 sectionIndex, RPLMappingRegion* regionMappingInfo, MPTR mappedAddress)
 {
-	rplSectionEntryNew_t* section = RPLLoader_GetSection(rplLoaderContext, sectionIndex);
+	RPLFileSectionEntry* section = RPLLoader_GetSection(rplLoaderContext, sectionIndex);
 	if (section == nullptr)
 		return false;
 
@@ -426,11 +443,7 @@ bool RPLLoader_LoadSingleSection(RPLModule* rplLoaderContext, sint32 sectionInde
 		cemuLog_logDebug(LogType::Force, "Suspicious section mapping offset: 0x{:08x}", mappingOffset);
 	uint32 sectionAddress = mappedAddress + mappingOffset;
 
-	rplLoaderContext->sectionAddressTable2[sectionIndex].ptr = memory_getPointerFromVirtualOffset(sectionAddress);
-
-	cemu_assert(rplLoaderContext->debugSectionLoadMask[sectionIndex] == false);
-	rplLoaderContext->debugSectionLoadMask[sectionIndex] = true;
-
+	rplLoaderContext->sectionAddressTable[sectionIndex].ptr = memory_getPointerFromVirtualOffset(sectionAddress);
 	// extract section
 	RPLUncompressedSection* uncompressedSection = RPLLoader_LoadUncompressedSection(rplLoaderContext, sectionIndex);
 	if (uncompressedSection == nullptr)
@@ -463,14 +476,14 @@ bool RPLLoader_LoadSections(sint32 aProcId, RPLModule* rplLoaderContext)
 	regionMappingTable.region[1].baseAddress = 0xFFFFFFFF;
 	regionMappingTable.region[2].baseAddress = 0xFFFFFFFF;
 	regionMappingTable.region[3].baseAddress = 0xFFFFFFFF;
-	for (sint32 i = 0; i < (sint32)rplLoaderContext->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rplLoaderContext->sectionTable.size(); i++)
 	{
-		rplSectionEntryNew_t* section = rplLoaderContext->sectionTablePtr + i;
-		uint32 sectionType = section->type;
-		uint32 sectionFlags = section->flags;
-		uint32 sectionVirtualAddr = section->virtualAddress;
-		uint32 sectionFileOffset = section->fileOffset;
-		uint32 sectionSize = section->sectionSize;
+		RPLFileSectionEntry& section = rplLoaderContext->sectionTable[i];
+		uint32 sectionType = section.type;
+		uint32 sectionFlags = section.flags;
+		uint32 sectionVirtualAddr = section.virtualAddress;
+		uint32 sectionFileOffset = section.fileOffset;
+		uint32 sectionSize = section.sectionSize;
 		if(sectionSize == 0)
 			continue;
 		if (sectionType == SHT_RPL_CRCS)
@@ -497,7 +510,7 @@ bool RPLLoader_LoadSections(sint32 aProcId, RPLModule* rplLoaderContext)
 			continue;
 		}
 		else
-		{ 
+		{
 			regionMappingTable.region[RPL_MAPPING_REGION_LOADERINFO].baseAddress = std::min(regionMappingTable.region[RPL_MAPPING_REGION_LOADERINFO].baseAddress, sectionVirtualAddr);
 			continue;
 
@@ -524,7 +537,7 @@ bool RPLLoader_LoadSections(sint32 aProcId, RPLModule* rplLoaderContext)
 	PPCRecompiler_allocateRange(rplLoaderContext->regionMappingBase_text.GetMPTR(), regionTextSize + 0x1000);
 
 	// workaround for DKC Tropical Freeze
-	if (boost::iequals(rplLoaderContext->moduleName2, "rs10_production"))
+	if (rplLoaderContext->moduleName == "rs10_production")
 	{
 		// allocate additional 12MB of unused data to get below a size of 0x3E200000 for the main ExpHeap
 		// otherwise the game will assume it's running on a Devkit unit with 2GB of RAM and subtract 1GB from available space
@@ -535,66 +548,66 @@ bool RPLLoader_LoadSections(sint32 aProcId, RPLModule* rplLoaderContext)
 	rplLoaderContext->regionSize_loaderInfo = regionLoaderinfoSize;
 	rplLoaderContext->regionSize_text = regionTextSize;
 
+	// set original base addresses
+	rplLoaderContext->regionOrigAddr_text = regionMappingTable.region[RPL_MAPPING_REGION_TEXT].baseAddress;
+	rplLoaderContext->regionOrigAddr_data = regionMappingTable.region[RPL_MAPPING_REGION_DATA].baseAddress;
+
 	// load data sections
-	for (sint32 i = 0; i < (sint32)rplLoaderContext->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rplLoaderContext->sectionTable.size(); i++)
 	{
-		rplSectionEntryNew_t* section = rplLoaderContext->sectionTablePtr + i;
-		uint32 sectionType = section->type;
-		uint32 sectionFlags = section->flags;
-		if (section->sectionSize == 0)
+		RPLFileSectionEntry& section = rplLoaderContext->sectionTable[i];
+		uint32 sectionType = section.type;
+		uint32 sectionFlags = section.flags;
+		if (section.sectionSize == 0)
 			continue;
-		if( rplLoaderContext->sectionAddressTable2[i].ptr != nullptr )
+		if( rplLoaderContext->sectionAddressTable[i].ptr != nullptr )
 			continue;
 		if ((sectionFlags & 2) == 0)
 			continue;
 		if ((sectionFlags & 1) == 0)
 			continue;
-
 		RPLLoader_LoadSingleSection(rplLoaderContext, i, regionMappingTable.region + RPL_MAPPING_REGION_DATA, rplLoaderContext->regionMappingBase_data);
 	}
 	// load loaderinfo sections
-	for (sint32 i = 0; i < (sint32)rplLoaderContext->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rplLoaderContext->sectionTable.size(); i++)
 	{
-		rplSectionEntryNew_t* section = rplLoaderContext->sectionTablePtr + i;
-		uint32 sectionType = section->type;
-		uint32 sectionFlags = section->flags;
-		if (section->sectionSize == 0)
+		RPLFileSectionEntry& section = rplLoaderContext->sectionTable[i];
+		uint32 sectionType = section.type;
+		uint32 sectionFlags = section.flags;
+		if (section.sectionSize == 0)
 			continue;
-		if (rplLoaderContext->sectionAddressTable2[i].ptr != nullptr)
+		if (rplLoaderContext->sectionAddressTable[i].ptr != nullptr)
 			continue;
 		if ((sectionFlags & 2) == 0)
 			continue;
 		if(sectionType != SHT_RPL_EXPORTS && sectionType != SHT_RPL_IMPORTS && (sectionFlags&5) != 0 )
 			continue;
-		bool readRaw = false;
-
 		RPLLoader_LoadSingleSection(rplLoaderContext, i, regionMappingTable.region + RPL_MAPPING_REGION_LOADERINFO, rplLoaderContext->regionMappingBase_loaderInfo);
-
 		if (sectionType == SHT_RPL_EXPORTS)
 		{
-			uint8* sectionAddress = (uint8*)rplLoaderContext->sectionAddressTable2[i].ptr;
+			uint8* sectionAddress = (uint8*)rplLoaderContext->sectionAddressTable[i].ptr;
 			if ((sectionFlags & 4) != 0)
 			{
 				rplLoaderContext->exportFCount = *(uint32be*)(sectionAddress + 0);
-				rplLoaderContext->exportFDataPtr = (rplExportTableEntry_t*)(sectionAddress + 8);
+				rplLoaderContext->exportFDataPtr = (RPLFileExportTableEntry*)(sectionAddress + 8);
 			}
 			else
 			{
 				rplLoaderContext->exportDCount = *(uint32be*)(sectionAddress + 0);
-				rplLoaderContext->exportDDataPtr = (rplExportTableEntry_t*)(sectionAddress + 8);
+				rplLoaderContext->exportDDataPtr = (RPLFileExportTableEntry*)(sectionAddress + 8);
 			}
 		}
 	}
 	// load text sections
 	uint32 textSectionMappedBase = rplLoaderContext->regionMappingBase_text.GetMPTR() + (uint32)rplLoaderContext->fileInfo.trampolineAdjustment; // leave some space for trampolines before the code section begins
-	for (sint32 i = 0; i < (sint32)rplLoaderContext->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rplLoaderContext->sectionTable.size(); i++)
 	{
-		rplSectionEntryNew_t* section = rplLoaderContext->sectionTablePtr + i;
-		uint32 sectionType = section->type;
-		uint32 sectionFlags = section->flags;
-		if( section->sectionSize == 0 )
+		RPLFileSectionEntry& section = rplLoaderContext->sectionTable[i];
+		uint32 sectionType = section.type;
+		uint32 sectionFlags = section.flags;
+		if( section.sectionSize == 0 )
 			continue;
-		if (rplLoaderContext->sectionAddressTable2[i].ptr != nullptr)
+		if (rplLoaderContext->sectionAddressTable[i].ptr != nullptr)
 			continue;
 		if ((sectionFlags & 2) == 0)
 			continue;
@@ -602,13 +615,11 @@ bool RPLLoader_LoadSections(sint32 aProcId, RPLModule* rplLoaderContext)
 			continue;
 		if( sectionType == SHT_RPL_EXPORTS)
 			continue;
-
-		if (section->type == 0x8)
+		if (section.type == SHT_NOBITS)
 		{
-			cemuLog_log(LogType::Force, "RPLLoader: Unsupported text section type 0x8");
+			cemuLog_log(LogType::Force, "RPLLoader: Unsupported text section type SHT_NOBITS");
 			cemu_assert_debug(false);
 		}
-
 		RPLLoader_LoadSingleSection(rplLoaderContext, i, regionMappingTable.region + RPL_MAPPING_REGION_TEXT, textSectionMappedBase);
 	}
 	// load temp region sections
@@ -620,23 +631,23 @@ bool RPLLoader_LoadSections(sint32 aProcId, RPLModule* rplLoaderContext)
 	rplLoaderContext->tempRegionAllocSize = tempRegionAllocSize;
 	memcpy(tempRegionPtr, rplLoaderContext->RPLRawData.data()+regionMappingTable.region[RPL_MAPPING_REGION_TEMP].baseAddress, tempRegionSize);
 	// load temp region sections
-	for (sint32 i = 0; i < (sint32)rplLoaderContext->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rplLoaderContext->sectionTable.size(); i++)
 	{
-		rplSectionEntryNew_t* section = rplLoaderContext->sectionTablePtr + i;
-		uint32 sectionType = section->type;
-		uint32 sectionFlags = section->flags;
-		if (section->sectionSize == 0)
+		RPLFileSectionEntry& section = rplLoaderContext->sectionTable[i];
+		uint32 sectionType = section.type;
+		uint32 sectionFlags = section.flags;
+		if (section.sectionSize == 0)
 			continue;
-		if (rplLoaderContext->sectionAddressTable2[i].ptr != nullptr)
+		if (rplLoaderContext->sectionAddressTable[i].ptr != nullptr)
 			continue;
 		if (sectionType == SHT_RPL_FILEINFO || sectionType == SHT_RPL_CRCS)
 			continue;
 		// calculate offset within temp section
-		uint32 sectionFileOffset = section->fileOffset;
-		uint32 sectionSize = section->sectionSize;
+		uint32 sectionFileOffset = section.fileOffset;
+		uint32 sectionSize = section.sectionSize;
 		cemu_assert_debug(sectionFileOffset >= regionMappingTable.region[RPL_MAPPING_REGION_TEMP].baseAddress);
 		cemu_assert_debug((sectionFileOffset + sectionSize) <= regionMappingTable.region[RPL_MAPPING_REGION_TEMP].endAddress);
-		rplLoaderContext->sectionAddressTable2[i].ptr = (tempRegionPtr + (sectionFileOffset - regionMappingTable.region[RPL_MAPPING_REGION_TEMP].baseAddress));
+		rplLoaderContext->sectionAddressTable[i].ptr = (tempRegionPtr + (sectionFileOffset - regionMappingTable.region[RPL_MAPPING_REGION_TEMP].baseAddress));
 
 		uint32 sectionEndAddress = sectionFileOffset + sectionSize;
 		regionMappingTable.region[RPL_MAPPING_REGION_TEMP].calcEndAddress = std::max(regionMappingTable.region[RPL_MAPPING_REGION_TEMP].calcEndAddress, sectionEndAddress);
@@ -675,7 +686,7 @@ struct RPLFileSymtabEntry
 struct RPLSharedImportTracking
 {
 	RPLModule* rplLoaderContext; // rpl loader context of module with exports
-	rplSectionEntryNew_t* exportSection; // export section
+	RPLFileSectionEntry* exportSection; // export section
 	char modulename[RPL_MODULE_NAME_LENGTH];
 };
 
@@ -843,7 +854,7 @@ MPTR _findHLEExport(RPLModule* rplLoaderContext, RPLSharedImportTracking* shared
 		MPTR weakExportAddr = osLib_getPointer(libname, symbolName);
 		if (weakExportAddr != 0xFFFFFFFF)
 			return weakExportAddr;
-		cemuLog_logDebug(LogType::Force, "Unsupported data export ({}): {}.{}", rplLoaderContext->moduleName2, libname, symbolName);
+		cemuLog_logDebug(LogType::Force, "Unsupported data export ({}): {}.{}", rplLoaderContext->moduleName, libname, symbolName);
 		return MPTR_NULL;
 	}
 	else
@@ -889,10 +900,10 @@ uint32 RPLLoader_FindModuleExport(RPLModule* rplLoaderContext, bool isData, cons
 	return 0;
 }
 
-bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectionIndex, rplSectionEntryNew_t* symTabSection, std::span<RPLSharedImportTracking> sharedImportTracking, uint32 linkMode)
+bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectionIndex, RPLFileSectionEntry* symTabSection, std::span<RPLSharedImportTracking> sharedImportTracking, uint32 linkMode)
 {
 	uint32 sectionSize = symTabSection->sectionSize;
-	uint32 symbolEntrySize = symTabSection->ukn24;
+	uint32 symbolEntrySize = symTabSection->symbolEntrySize;
 	if (symbolEntrySize == 0)
 		symbolEntrySize = 0x10;
 	cemu_assert(symbolEntrySize == 0x10);
@@ -900,28 +911,26 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 	uint32 symbolCount = sectionSize / symbolEntrySize;
 	cemu_assert(symbolCount >= 2);
 
-	uint16 sectionCount = rplLoaderContext->rplHeader.sectionTableEntryCount;
-	uint8* symtabData = (uint8*)rplLoaderContext->sectionAddressTable2[symtabSectionIndex].ptr;
-
+	uint8* symtabData = (uint8*)rplLoaderContext->sectionAddressTable[symtabSectionIndex].ptr;
 	uint32 strtabSectionIndex = symTabSection->symtabSectionIndex;
-	uint8* strtabData = (uint8*)rplLoaderContext->sectionAddressTable2[strtabSectionIndex].ptr;
-	uint32 strtabSize = rplLoaderContext->sectionTablePtr[strtabSectionIndex].sectionSize;
+	uint8* strtabData = (uint8*)rplLoaderContext->sectionAddressTable[strtabSectionIndex].ptr;
+	uint32 strtabSize = rplLoaderContext->sectionTable[strtabSectionIndex].sectionSize;
 
 	for (uint32 i = 0; i < symbolCount; i++)
 	{
 		RPLFileSymtabEntry* sym = (RPLFileSymtabEntry*)(symtabData + i*symbolEntrySize);
 		uint16 symSectionIndex = sym->sectionIndex;
-		if (symSectionIndex == 0 || symSectionIndex >= sectionCount)
+		if (symSectionIndex == 0 || symSectionIndex >= rplLoaderContext->sectionTable.size())
 			continue;
-		void* symbolSectionAddress = rplLoaderContext->sectionAddressTable2[symSectionIndex].ptr;
+		void* symbolSectionAddress = rplLoaderContext->sectionAddressTable[symSectionIndex].ptr;
 		if (symbolSectionAddress == nullptr)
 		{
 			sym->symbolAddress = 0xCD000000 | i;
 			continue;
 		}
-		rplSectionEntryNew_t* symbolSection = rplLoaderContext->sectionTablePtr + symSectionIndex;
-		uint32 symbolOffset = sym->symbolAddress - symbolSection->virtualAddress;
-		
+		RPLFileSectionEntry& symbolSection = rplLoaderContext->sectionTable[symSectionIndex];
+		uint32 symbolOffset = sym->symbolAddress - symbolSection.virtualAddress;
+
 		if (symSectionIndex >= sharedImportTracking.size())
 		{
 			cemuLog_log(LogType::Force, "RPL-Loader: Symbol {} references invalid section", i);
@@ -936,7 +945,7 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 			{
 				cemu_assert(symbolSectionAddress >= memory_base && symbolSectionAddress <= (memory_base + 0x100000000ULL));
 				uint32 symbolSectionMPTR = memory_getVirtualOffsetFromPointer(symbolSectionAddress);
-				uint32 symbolRelativeAddress = (uint32)sym->symbolAddress - (uint32)symbolSection->virtualAddress;
+				uint32 symbolRelativeAddress = (uint32)sym->symbolAddress - (uint32)symbolSection.virtualAddress;
 
 				sym->symbolAddress = (symbolSectionMPTR + symbolRelativeAddress);
 				continue; // ?
@@ -961,7 +970,7 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 				}
 				else
 				{
-					bool isDataExport = (rplLoaderContext->sectionTablePtr[symSectionIndex].flags & 0x4) == 0;
+					bool isDataExport = (symbolSection.flags & 0x4) == 0;
 					exportAddress = _findHLEExport(rplLoaderContext, sharedImportTracking.data() + symSectionIndex, sharedImportTracking[symSectionIndex].modulename, symbolName, isDataExport);
 				}
 
@@ -974,7 +983,7 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 				char* symbolName = (char*)strtabData + nameOffset;
 
 				bool foundExport = false;
-				if ((rplLoaderContext->sectionTablePtr[symSectionIndex].flags & 0x4) != 0)
+				if ((symbolSection.flags & 0x4) != 0)
 				{
 					// find function export
 					char* exportNameData = (char*)((uint8*)ctxExportModule->exportFDataPtr - 8);
@@ -1036,14 +1045,14 @@ bool RPLLoader_FixImportSymbols(RPLModule* rplLoaderContext, sint32 symtabSectio
 			uint32 symbolType = sym->info & 0xF;
 			if (symbolType == 6)
 				continue;
-			if (((uint32)symbolSection->type != SHT_RPL_IMPORTS && linkMode != 2) ||
-				((uint32)symbolSection->type == SHT_RPL_IMPORTS && linkMode != 1 && linkMode != 2)
+			if (((uint32)symbolSection.type != SHT_RPL_IMPORTS && linkMode != 2) ||
+				((uint32)symbolSection.type == SHT_RPL_IMPORTS && linkMode != 1 && linkMode != 2)
 				)
 			{
 				// update virtual address to match actual mapped address
 				cemu_assert(symbolSectionAddress >= memory_base && symbolSectionAddress <= (memory_base + 0x100000000ULL));
 				uint32 symbolSectionMPTR = memory_getVirtualOffsetFromPointer(symbolSectionAddress);
-				uint32 symbolRelativeAddress = (uint32)sym->symbolAddress - (uint32)symbolSection->virtualAddress;
+				uint32 symbolRelativeAddress = (uint32)sym->symbolAddress - (uint32)symbolSection.virtualAddress;
 				sym->symbolAddress = (symbolSectionMPTR + symbolRelativeAddress);
 			}
 		}
@@ -1223,31 +1232,31 @@ bool RPLLoader_ApplySingleReloc(RPLModule* rplLoaderContext, uint32 uknR3, uint8
 	return true;
 }
 
-bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex, rplSectionEntryNew_t* section, uint32 linkMode)
+bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex, RPLFileSectionEntry* section, uint32 linkMode)
 {
 	uint32 relocTargetSectionIndex = section->relocTargetSectionIndex;
-	if (relocTargetSectionIndex >= (uint32)rplLoaderContext->rplHeader.sectionTableEntryCount)
-		assert_dbg();
+	cemu_assert(relocTargetSectionIndex < rplLoaderContext->sectionTable.size());
 	uint32 symtabSectionIndex = section->symtabSectionIndex;
-	uint8* relocTargetSectionAddress = (uint8*)(rplLoaderContext->sectionAddressTable2[relocTargetSectionIndex].ptr);
+	cemu_assert(symtabSectionIndex < rplLoaderContext->sectionTable.size());
+	uint8* relocTargetSectionAddress = (uint8*)(rplLoaderContext->sectionAddressTable[relocTargetSectionIndex].ptr);
 	cemu_assert(relocTargetSectionAddress);
 	// get symtab info
-	rplSectionEntryNew_t* symtabSection = rplLoaderContext->sectionTablePtr + symtabSectionIndex;
-	uint32 symtabSectionSize = symtabSection->sectionSize;
-	uint32 symbolEntrySize = symtabSection->ukn24;
+	RPLFileSectionEntry& symtabSection = rplLoaderContext->sectionTable[symtabSectionIndex];
+	uint32 symtabSectionSize = symtabSection.sectionSize;
+	uint32 symbolEntrySize = symtabSection.symbolEntrySize;
 	if (symbolEntrySize == 0)
 		symbolEntrySize = 0x10;
 	cemu_assert(symbolEntrySize == 0x10);
 	cemu_assert((symtabSectionSize % symbolEntrySize) == 0);
 	uint32 symbolCount = symtabSectionSize / symbolEntrySize;
 	cemu_assert(symbolCount >= 2);
-	uint8* symtabData = (uint8*)rplLoaderContext->sectionAddressTable2[symtabSectionIndex].ptr;
+	uint8* symtabData = (uint8*)rplLoaderContext->sectionAddressTable[symtabSectionIndex].ptr;
 	// decompress reloc section if needed
 	uint8* relocData;
 	uint32 relocSize;
 	if ((uint32)(section->flags) & SHF_RPL_COMPRESSED)
 	{
-		uint8* relocRawData = (uint8*)rplLoaderContext->sectionAddressTable2[relaSectionIndex].ptr;
+		uint8* relocRawData = (uint8*)rplLoaderContext->sectionAddressTable[relaSectionIndex].ptr;
 		uint32 relocUncompressedSize = *(uint32be*)relocRawData;
 		relocData = (uint8*)malloc(relocUncompressedSize);
 		relocSize = relocUncompressedSize;
@@ -1272,7 +1281,7 @@ bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex,
 	}
 	else
 	{
-		relocData = (uint8*)rplLoaderContext->sectionAddressTable2[relaSectionIndex].ptr;
+		relocData = (uint8*)rplLoaderContext->sectionAddressTable[relaSectionIndex].ptr;
 		relocSize = section->sectionSize;
 	}
 	// check CRC
@@ -1280,11 +1289,11 @@ bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex,
 	uint32 crc = rplLoaderContext->GetSectionCRC(relaSectionIndex);
 	if (calcCRC != crc)
 	{
-		cemuLog_log(LogType::Force, "RPLLoader {} - Relocation section {} has CRC mismatch - Calc: {:08x} Actual: {:08x}", rplLoaderContext->moduleName2.c_str(), relaSectionIndex, calcCRC, crc);
+		cemuLog_log(LogType::Force, "RPLLoader {} - Relocation section {} has CRC mismatch - Calc: {:08x} Actual: {:08x}", rplLoaderContext->moduleName.c_str(), relaSectionIndex, calcCRC, crc);
 	}
 	// process relocations
-	sint32 relocCount = relocSize / sizeof(rplRelocNew_t);
-	rplRelocNew_t* reloc = (rplRelocNew_t*)relocData;
+	sint32 relocCount = relocSize / sizeof(RPLFileRelocEntry);
+	RPLFileRelocEntry* reloc = (RPLFileRelocEntry*)relocData;
 	for (sint32 i = 0; i < relocCount; i++)
 	{
 		uint32 relocType = (uint32)reloc->symbolIndexAndType & 0xFF;
@@ -1304,7 +1313,7 @@ bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex,
 		// get symbol
 		RPLFileSymtabEntry* sym = (RPLFileSymtabEntry*)(symtabData + symbolEntrySize*relocSymbolIndex);
 
-		if ((uint32)sym->sectionIndex >= (uint32)rplLoaderContext->rplHeader.sectionTableEntryCount)
+		if ((uint32)sym->sectionIndex >= (uint32)rplLoaderContext->sectionTable.size())
 		{
 			cemuLog_logDebug(LogType::Force, "reloc with sectionIndex out of range 0x{:04x}", (uint32)sym->sectionIndex);
 			reloc++;
@@ -1313,7 +1322,7 @@ bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex,
 		// exclude symbols that arent ready yet
 		if (linkMode == 0)
 		{
-			if ((uint32)rplLoaderContext->sectionTablePtr[(uint32)sym->sectionIndex].type == SHT_RPL_IMPORTS)
+			if ((uint32)rplLoaderContext->sectionTable[(uint32)sym->sectionIndex].type == SHT_RPL_IMPORTS)
 			{
 				reloc++;
 				continue;
@@ -1342,7 +1351,8 @@ bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex,
 			}
 			tlsModuleIndex = rplLoaderContext->fileInfo.tlsModuleIndex;
 		}
-		uint32 relocOffset = (uint32)reloc->relocOffset - (uint32)rplLoaderContext->sectionTablePtr[relocTargetSectionIndex].virtualAddress;
+		cemu_assert(relocTargetSectionIndex < rplLoaderContext->sectionTable.size());
+		uint32 relocOffset = (uint32)reloc->relocOffset - (uint32)rplLoaderContext->sectionTable[relocTargetSectionIndex].virtualAddress;
 		RPLLoader_ApplySingleReloc(rplLoaderContext, 0, relocTargetSectionAddress, relocType, symbolBinding == 2, relocOffset, reloc->relocAddend, symbolAddress, tlsModuleIndex);
 
 		// next reloc
@@ -1357,28 +1367,28 @@ bool RPLLoader_ApplyRelocs(RPLModule* rplLoaderContext, sint32 relaSectionIndex,
 bool RPLLoader_HandleRelocs(RPLModule* rplLoaderContext, std::span<RPLSharedImportTracking> sharedImportTracking, uint32 linkMode)
 {
 	// resolve relocs
-	for (sint32 i = 0; i < (sint32)rplLoaderContext->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rplLoaderContext->sectionTable.size(); i++)
 	{
-		rplSectionEntryNew_t* section = rplLoaderContext->sectionTablePtr + i;
-		uint32 sectionType = section->type;
+		RPLFileSectionEntry& section = rplLoaderContext->sectionTable[i];
+		uint32 sectionType = section.type;
 		if( sectionType != SHT_SYMTAB )
 			continue;
-		RPLLoader_FixImportSymbols(rplLoaderContext, i, section, sharedImportTracking, linkMode);
+		RPLLoader_FixImportSymbols(rplLoaderContext, i, &section, sharedImportTracking, linkMode);
 	}
 
 	// apply relocs again after we have fixed the import section
-	for (sint32 i = 0; i < (sint32)rplLoaderContext->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rplLoaderContext->sectionTable.size(); i++)
 	{
-		rplSectionEntryNew_t* section = rplLoaderContext->sectionTablePtr + i;
-		uint32 sectionType = section->type;
+		RPLFileSectionEntry& section = rplLoaderContext->sectionTable[i];
+		uint32 sectionType = section.type;
 		if (sectionType != SHT_RELA)
 			continue;
-		RPLLoader_ApplyRelocs(rplLoaderContext, i, section, linkMode);
+		RPLLoader_ApplyRelocs(rplLoaderContext, i, &section, linkMode);
 	}
 	return true;
 }
 
-void _RPLLoader_ExtractModuleNameFromPath(char* output, std::string_view input)
+std::string _RPLLoader_ExtractModuleNameFromPath(std::string_view input)
 {
 	// scan to last '/'
 	cemu_assert(!input.empty());
@@ -1403,10 +1413,11 @@ void _RPLLoader_ExtractModuleNameFromPath(char* output, std::string_view input)
 	size_t nameLen = endIndex - startIndex;
 	cemu_assert(nameLen != 0);
 	nameLen = std::min<size_t>(nameLen, RPL_MODULE_NAME_LENGTH-1);
-	memcpy(output, input.data() + startIndex, nameLen);
-	output[nameLen] = '\0';
+	std::string output;
+	output.append(input.data() + startIndex, nameLen);
 	// convert to lower case
-	std::for_each(output, output + nameLen, [](char& c) {c = _ansiToLower(c);});
+	std::for_each(output.begin(), output.end(), [](char& c) {c = _ansiToLower(c);});
+	return output;
 }
 
 void RPLLoader_InitState()
@@ -1418,7 +1429,7 @@ void RPLLoader_InitState()
 	rplLoaderHeap_codeArea2.setHeapBase(memory_getPointerFromVirtualOffset(MEMORY_CODEAREA_ADDR));
 	rplLoaderHeap_workarea.setHeapBase(memory_getPointerFromVirtualOffset(MEMORY_RPLLOADER_AREA_ADDR));
 	g_heapTrampolineArea.setBaseAllocator(&rplLoaderHeap_lowerAreaCodeMem2);
-    RPLLoader_ResetState();
+    RPLLoader_UnloadAll();
 }
 
 void RPLLoader_BeginCemuhookCRC(RPLModule* rpl)
@@ -1426,18 +1437,18 @@ void RPLLoader_BeginCemuhookCRC(RPLModule* rpl)
 	// calculate some values required for CRC
 	sint32 sectionSymTableIndex = -1;
 	sint32 sectionStrTableIndex = -1;
-	for (sint32 i = 0; i < rpl->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rpl->sectionTable.size(); i++)
 	{
-		if (rpl->sectionTablePtr[i].type == SHT_SYMTAB)
+		if (rpl->sectionTable[i].type == SHT_SYMTAB)
 			sectionSymTableIndex = i;
-		if (rpl->sectionTablePtr[i].type == SHT_STRTAB && i != rpl->rplHeader.nameSectionIndex && sectionStrTableIndex == -1)
+		if (rpl->sectionTable[i].type == SHT_STRTAB && i != rpl->rplHeader.nameSectionIndex && sectionStrTableIndex == -1)
 			sectionStrTableIndex = i;
 	}
 	// init patches CRC
 	rpl->patchCRC = 0;
 	static const uint8 rplMagic[4] = { 0x7F, 'R', 'P', 'X' };
 	rpl->patchCRC = crc32_calc(rpl->patchCRC, rplMagic, sizeof(rplMagic));
-	sint32 sectionCount = rpl->rplHeader.sectionTableEntryCount;
+	sint32 sectionCount = rpl->sectionTable.size();
 	rpl->patchCRC = crc32_calc(rpl->patchCRC, &sectionCount, sizeof(sectionCount));
 	rpl->patchCRC = crc32_calc(rpl->patchCRC, &sectionSymTableIndex, sizeof(sectionSymTableIndex));
 	rpl->patchCRC = crc32_calc(rpl->patchCRC, &sectionStrTableIndex, sizeof(sectionStrTableIndex));
@@ -1445,22 +1456,22 @@ void RPLLoader_BeginCemuhookCRC(RPLModule* rpl)
 	rpl->patchCRC = crc32_calc(rpl->patchCRC, &sectionSectNameTableIndex, sizeof(sectionSectNameTableIndex));
 
 	// sections
-	for (sint32 i = 0; i < rpl->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rpl->sectionTable.size(); i++)
 	{
-		auto sect = rpl->sectionTablePtr + i;
-		uint32 nameOffset = sect->nameOffset;
-		uint32 shType = sect->type;
-		uint32 flags = sect->flags;
-		uint32 virtualAddress = sect->virtualAddress;
-		uint32 alignment = sect->alignment;
-		uint32 sectionFileOffset = sect->fileOffset;
-		uint32 sectionCompressedSize = sect->sectionSize;
+		RPLFileSectionEntry& sect = rpl->sectionTable[i];
+		uint32 nameOffset = sect.nameOffset;
+		uint32 shType = sect.type;
+		uint32 flags = sect.flags;
+		uint32 virtualAddress = sect.virtualAddress;
+		uint32 alignment = sect.alignment;
+		uint32 sectionFileOffset = sect.fileOffset;
+		uint32 sectionCompressedSize = sect.sectionSize;
 		uint32 rawSize = 0;
 		bool memoryAllocated = false;
 		void* rawData = nullptr;
 		if (shType == SHT_NOBITS)
 		{
-			rawData = NULL;
+			rawData = nullptr;
 			rawSize = sectionCompressedSize;
 		}
 		else if ((flags&SHF_RPL_COMPRESSED) != 0)
@@ -1527,43 +1538,26 @@ void RPLLoader_BeginCemuhookCRC(RPLModule* rpl)
 
 void RPLLoader_incrementModuleDependencyRefs(RPLModule* rpl)
 {
-	for (uint32 i = 0; i < (uint32)rpl->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rpl->sectionTable.size(); i++)
 	{
-		if (rpl->sectionTablePtr[i].type != (uint32be)SHT_RPL_IMPORTS)
+		RPLFileSectionEntry& section = rpl->sectionTable[i];
+		if (section.type != (uint32be)SHT_RPL_IMPORTS)
 			continue;
-		char* libName = (char*)((uint8*)rpl->sectionAddressTable2[i].ptr + 8);
+		char* libName = (char*)((uint8*)rpl->sectionAddressTable[i].ptr + 8);
 		RPLLoader_AddDependency(libName);
 	}
 }
 
 void RPLLoader_decrementModuleDependencyRefs(RPLModule* rpl)
 {
-	for (uint32 i = 0; i < (uint32)rpl->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rpl->sectionTable.size(); i++)
 	{
-		if (rpl->sectionTablePtr[i].type != (uint32be)SHT_RPL_IMPORTS)
+		RPLFileSectionEntry& section = rpl->sectionTable[i];
+		if (section.type != (uint32be)SHT_RPL_IMPORTS)
 			continue;
-		char* libName = (char*)((uint8*)rpl->sectionAddressTable2[i].ptr + 8);
+		char* libName = (char*)((uint8*)rpl->sectionAddressTable[i].ptr + 8);
 		RPLLoader_RemoveDependency(libName);
 	}
-}
-
-void RPLLoader_UpdateEntrypoint(RPLModule* rpl)
-{
-	uint32 virtualEntrypoint = rpl->rplHeader.entrypoint;
-	uint32 entrypoint = 0xFFFFFFFF;
-	for (sint32 i = 0; i < (sint32)rpl->rplHeader.sectionTableEntryCount; i++)
-	{
-		rplSectionEntryNew_t* section = rpl->sectionTablePtr + i;
-		uint32 sectionStartAddr = (uint32)section->virtualAddress;
-		uint32 sectionEndAddr = (uint32)section->virtualAddress + (uint32)section->sectionSize;
-		if (virtualEntrypoint >= sectionStartAddr && virtualEntrypoint < sectionEndAddr)
-		{
-			cemu_assert_debug(entrypoint == 0xFFFFFFFF);
-			entrypoint = (virtualEntrypoint - sectionStartAddr + memory_getVirtualOffsetFromPointer(rpl->sectionAddressTable2[i].ptr));
-		}
-	}
-	cemu_assert(entrypoint != 0xFFFFFFFF);
-	rpl->entrypoint = entrypoint;
 }
 
 void RPLLoader_InitModuleAllocator(RPLModule* rpl)
@@ -1578,12 +1572,11 @@ void RPLLoader_InitModuleAllocator(RPLModule* rpl)
 }
 
 // map rpl into memory, but do not resolve relocs and imports yet
-RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, char* name)
+RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, std::string_view name)
 {
-	char moduleName[RPL_MODULE_NAME_LENGTH];
-	_RPLLoader_ExtractModuleNameFromPath(moduleName, name);
+	std::string moduleName = _RPLLoader_ExtractModuleNameFromPath(name);
 	RPLModule* rpl = nullptr;
-	if (RPLLoader_ProcessHeaders({ moduleName }, rplData, size, &rpl) == false)
+	if (RPLLoader_ProcessHeaders(moduleName, rplData, size, &rpl) == false)
 	{
 		delete rpl;
 		return nullptr;
@@ -1595,19 +1588,18 @@ RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, char* name)
 		delete rpl;
 		return nullptr;
 	}
-
 	cemuLog_logDebug(LogType::Force, "Load {} Code-Offset: -0x{:x}", name, rpl->regionMappingBase_text.GetMPTR() - 0x02000000);
-
 	// sdata (r2/r13)
 	uint32 sdataBaseAddress = rpl->fileInfo.sdataBase1; // base + 0x8000
 	uint32 sdataBaseAddress2 = rpl->fileInfo.sdataBase2; // base + 0x8000
-	for (uint32 i = 0; i < (uint32)rpl->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rpl->sectionTable.size(); i++)
 	{
-		if(rpl->sectionTablePtr[i].sectionSize == 0)
+		auto& section = rpl->sectionTable[i];
+		if(section.sectionSize == 0)
 			continue;
-		uint32 sectionFlags = rpl->sectionTablePtr[i].flags;
-		uint32 sectionVirtualAddress = rpl->sectionTablePtr[i].virtualAddress;
-		uint32 sectionSize = rpl->sectionTablePtr[i].sectionSize;
+		uint32 sectionFlags = section.flags;
+		uint32 sectionVirtualAddress = section.virtualAddress;
+		uint32 sectionSize = section.sectionSize;
 		if( (sectionFlags&4) != 0 )
 			continue;
 		if(sdataBaseAddress == 0x00008000 && sdataBaseAddress2 == 0x00008000)
@@ -1616,14 +1608,14 @@ RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, char* name)
 		if ((sdataBaseAddress - 0x8000) >= (sectionVirtualAddress) &&
 			(sdataBaseAddress - 0x8000) <= (sectionVirtualAddress + sectionSize))
 		{
-			uint32 rplLoader_sdataAddrNew = memory_getVirtualOffsetFromPointer(rpl->sectionAddressTable2[i].ptr) + (sdataBaseAddress - sectionVirtualAddress);
+			uint32 rplLoader_sdataAddrNew = memory_getVirtualOffsetFromPointer(rpl->sectionAddressTable[i].ptr) + (sdataBaseAddress - sectionVirtualAddress);
 			rplLoader_sdataAddr = rplLoader_sdataAddrNew;
 		}
 		// sdata 2
 		if ((sdataBaseAddress2 - 0x8000) >= (sectionVirtualAddress) &&
 			(sdataBaseAddress2 - 0x8000) <= (sectionVirtualAddress + sectionSize))
 		{
-			rplLoader_sdata2Addr = memory_getVirtualOffsetFromPointer(rpl->sectionAddressTable2[i].ptr) + (sdataBaseAddress2 - sectionVirtualAddress);
+			rplLoader_sdata2Addr = memory_getVirtualOffsetFromPointer(rpl->sectionAddressTable[i].ptr) + (sdataBaseAddress2 - sectionVirtualAddress);
 		}
 
 	}
@@ -1637,12 +1629,13 @@ RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, char* name)
 	// find TLS section
 	uint32 tlsStartAddress = 0xFFFFFFFF;
 	uint32 tlsEndAddress = 0;
-	for (uint32 i = 0; i < (uint32)rpl->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rpl->sectionTable.size(); i++)
 	{
-		if ( ((uint32)rpl->sectionTablePtr[i].flags & SHF_TLS) == 0 )
+		auto& section = rpl->sectionTable[i];
+		if ( ((uint32)section.flags & SHF_TLS) == 0 )
 			continue;
-		uint32 sectionVirtualAddress = rpl->sectionTablePtr[i].virtualAddress;
-		uint32 sectionSize = rpl->sectionTablePtr[i].sectionSize;
+		uint32 sectionVirtualAddress = section.virtualAddress;
+		uint32 sectionSize = section.sectionSize;
 		tlsStartAddress = std::min(tlsStartAddress, sectionVirtualAddress);
 		tlsEndAddress = std::max(tlsEndAddress, sectionVirtualAddress+sectionSize);
 	}
@@ -1655,15 +1648,27 @@ RPLModule* RPLLoader_LoadFromMemory(uint8* rplData, sint32 size, char* name)
 	rpl->tlsEndAddress = tlsEndAddress;
 
 	// add to module list
-	cemu_assert(rplModuleCount < 256);
-	rplModuleList[rplModuleCount] = rpl;
-	rplModuleCount++;
+	s_rplModuleList.push_back(rpl);
 
 	// track dependencies
 	RPLLoader_incrementModuleDependencyRefs(rpl);
 
-	// update entrypoint
-	RPLLoader_UpdateEntrypoint(rpl);
+	// calculate relocated entrypoint
+	uint32 virtualEntrypoint = rpl->rplHeader.entrypoint;
+	uint32 entrypoint = 0xFFFFFFFF;
+	for (size_t i = 0; i < rpl->sectionTable.size(); i++)
+	{
+		RPLFileSectionEntry& section = rpl->sectionTable[i];
+		uint32 sectionStartAddr = (uint32)section.virtualAddress;
+		uint32 sectionEndAddr = (uint32)section.virtualAddress + (uint32)section.sectionSize;
+		if (virtualEntrypoint >= sectionStartAddr && virtualEntrypoint < sectionEndAddr)
+		{
+			cemu_assert_debug(entrypoint == 0xFFFFFFFF);
+			entrypoint = (virtualEntrypoint - sectionStartAddr + memory_getVirtualOffsetFromPointer(rpl->sectionAddressTable[i].ptr));
+		}
+	}
+	cemu_assert(entrypoint != 0xFFFFFFFF);
+	rpl->entrypoint = entrypoint;
 	return rpl;
 }
 
@@ -1683,27 +1688,24 @@ void RPLLoader_LinkSingleModule(RPLModule* rplLoaderContext, bool resolveOnlyExp
 {
 	// setup shared import tracking
 	std::vector<RPLSharedImportTracking> sharedImportTracking;
-
-	sharedImportTracking.resize(rplLoaderContext->rplHeader.sectionTableEntryCount - 2);
-
+	sharedImportTracking.resize(rplLoaderContext->sectionTable.size() - 2);
 	memset(sharedImportTracking.data(), 0, sizeof(RPLSharedImportTracking) * sharedImportTracking.size());
 
-	for (uint32 i = 0; i < (uint32)rplLoaderContext->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rplLoaderContext->sectionTable.size(); i++)
 	{
-		if( rplLoaderContext->sectionTablePtr[i].type != (uint32be)SHT_RPL_IMPORTS )
+		auto& section = rplLoaderContext->sectionTable[i];
+		if( section.type != (uint32be)SHT_RPL_IMPORTS )
 			continue;
-		char* libName = (char*)((uint8*)rplLoaderContext->sectionAddressTable2[i].ptr + 8);
+		cemu_assert(section.sectionSize >= 9);
+		char* libName = (char*)((uint8*)rplLoaderContext->sectionAddressTable[i].ptr + 8);
 		// make module name
-		char _importModuleName[RPL_MODULE_NAME_LENGTH];
-		_RPLLoader_ExtractModuleNameFromPath(_importModuleName, libName);
-		// find in loaded module list
-		std::string importModuleName{_importModuleName};
+		std::string importModuleName = _RPLLoader_ExtractModuleNameFromPath(libName);
 		bool foundModule = false;
-		for (sint32 f = 0; f < rplModuleCount; f++)
+		for (auto& module : s_rplModuleList)
 		{
-			if (boost::iequals(rplModuleList[f]->moduleName2, importModuleName))
+			if (module->moduleName == importModuleName)
 			{
-				sharedImportTracking[i].rplLoaderContext = rplModuleList[f];
+				sharedImportTracking[i].rplLoaderContext = module;
 				memset(sharedImportTracking[i].modulename, 0, sizeof(sharedImportTracking[i].modulename));
 				strcpy_s(sharedImportTracking[i].modulename, importModuleName.c_str());
 				foundModule = true;
@@ -1726,10 +1728,10 @@ void RPLLoader_LinkSingleModule(RPLModule* rplLoaderContext, bool resolveOnlyExp
 	RPLLoader_FlushMemory(rplLoaderContext);
 }
 
-void RPLLoader_LoadSectionDebugSymbols(RPLModule* rplLoaderContext, rplSectionEntryNew_t* section, int symtabSectionIndex)
+void RPLLoader_LoadSectionDebugSymbols(RPLModule* rplLoaderContext, RPLFileSectionEntry* section, int symtabSectionIndex)
 {
 	uint32 sectionSize = section->sectionSize;
-	uint32 symbolEntrySize = section->ukn24;
+	uint32 symbolEntrySize = section->symbolEntrySize;
 	if (symbolEntrySize == 0)
 		symbolEntrySize = 0x10;
 	cemu_assert(symbolEntrySize == 0x10);
@@ -1737,35 +1739,38 @@ void RPLLoader_LoadSectionDebugSymbols(RPLModule* rplLoaderContext, rplSectionEn
 	uint32 symbolCount = sectionSize / symbolEntrySize;
 	cemu_assert(symbolCount >= 2);
 
-	uint16 sectionCount = rplLoaderContext->rplHeader.sectionTableEntryCount;
-	uint8* symtabData = (uint8*)rplLoaderContext->sectionAddressTable2[symtabSectionIndex].ptr;
+	uint8* symtabData = (uint8*)rplLoaderContext->sectionAddressTable[symtabSectionIndex].ptr;
 
 	uint32 strtabSectionIndex = section->symtabSectionIndex;
-	uint8* strtabData = (uint8*)rplLoaderContext->sectionAddressTable2[strtabSectionIndex].ptr;
+	uint8* strtabData = (uint8*)rplLoaderContext->sectionAddressTable[strtabSectionIndex].ptr;
 
 	for (uint32 i = 0; i < symbolCount; i++)
 	{
 		RPLFileSymtabEntry* sym = (RPLFileSymtabEntry*)(symtabData + i * symbolEntrySize);
 
 		uint16 symSectionIndex = sym->sectionIndex;
-		if (symSectionIndex == 0 || symSectionIndex >= sectionCount)
+		if (symSectionIndex == 0 || symSectionIndex >= rplLoaderContext->sectionTable.size())
 			continue;
-		void* symbolSectionAddress = rplLoaderContext->sectionAddressTable2[symSectionIndex].ptr;
+		void* symbolSectionAddress = rplLoaderContext->sectionAddressTable[symSectionIndex].ptr;
 		if (symbolSectionAddress == nullptr)
 			continue;
-		rplSectionEntryNew_t* symbolSection = rplLoaderContext->sectionTablePtr + symSectionIndex;
-		if(symbolSection->type == SHT_RPL_EXPORTS || symbolSection->type == SHT_RPL_IMPORTS)
+		RPLFileSectionEntry& symbolSection = rplLoaderContext->sectionTable[symSectionIndex];
+		if(symbolSection.type == SHT_RPL_EXPORTS || symbolSection.type == SHT_RPL_IMPORTS)
 			continue; // exports and imports are handled separately
+		if ((symbolSection.flags & SHF_EXECUTE) == 0)
+			continue;
 
-		uint32 symbolOffset = sym->symbolAddress - symbolSection->virtualAddress;
+		uint32 symbolOffset = sym->symbolAddress - symbolSection.virtualAddress;
 
 		uint32 nameOffset = sym->ukn00;
 		if (nameOffset > 0)
 		{
 			char* symbolName = (char*)strtabData + nameOffset;
-			if (sym->info == 0x12)
+			uint8 symbolType = sym->info & 0xF;
+			uint8 symbolBinding = sym->info >> 4;
+			if (symbolType == 2 && symbolBinding <= 2)
 			{
-				rplSymbolStorage_store(rplLoaderContext->moduleName2.c_str(), symbolName, sym->symbolAddress);
+				rplSymbolStorage_store(rplLoaderContext->moduleName.c_str(), symbolName, sym->symbolAddress);
 			}
 		}
 	}
@@ -1773,49 +1778,59 @@ void RPLLoader_LoadSectionDebugSymbols(RPLModule* rplLoaderContext, rplSectionEn
 
 void RPLLoader_LoadDebugSymbols(RPLModule* rplLoaderContext)
 {
-	for (sint32 i = 0; i < (sint32)rplLoaderContext->rplHeader.sectionTableEntryCount; i++)
+	for (size_t i = 0; i < rplLoaderContext->sectionTable.size(); i++)
 	{
-		rplSectionEntryNew_t* section = rplLoaderContext->sectionTablePtr + i;
-		uint32 sectionType = section->type;
+		RPLFileSectionEntry& section = rplLoaderContext->sectionTable[i];
+		uint32 sectionType = section.type;
 		if (sectionType != SHT_SYMTAB)
 			continue;
-		RPLLoader_LoadSectionDebugSymbols(rplLoaderContext, section, i);
+		RPLLoader_LoadSectionDebugSymbols(rplLoaderContext, &section, i);
 	}
 }
 
-void RPLLoader_UnloadModule(RPLModule* rpl)
+void RPLLoader_UnloadModule(RPLDependency* rplDependency, bool skipPPCCalls)
 {
 	/*
 	  A note:
-	  Mario Party 10's mg0480.rpl (minigame Spike Ball Scramble) has a bug where it keeps running code (function 0x02086BCC for example) after RPL unload
+	  Mario Party 10's mg0408.rpl (minigame Spike Ball Scramble) has a bug where it keeps running code (function 0x02086BCC for example) after RPL unload
 	  It seems to rely on the RPL loader not zeroing released memory
 	*/
 
+	if (rplDependency->rplHLEModule)
+	{
+		cemu_assert_debug(!rplDependency->rplLoaderContext);
+		// HLE module unload logic is handled by parent functions for now
+		return;
+	}
+	RPLModule* rpl = rplDependency->rplLoaderContext;
 	// decrease reference counters of all dependencies
 	RPLLoader_decrementModuleDependencyRefs(rpl);
-
 	// save module config for this module in the debugger
-	debuggerWindow_notifyModuleUnloaded(rpl);
-
+	g_debuggerDispatcher.NotifyModuleUnloaded(rpl);
+	// call rpl_entry with reason unload
+	if (!skipPPCCalls)
+	{
+		cemu_assert_debug(PPCInterpreter_getCurrentInstance()); // must be running on a CPU emulation thread
+		if (rpl->entrypoint)
+		{
+			PPCCoreCallback(rpl->entrypoint, rplDependency->coreinitHandle, 2); // 2 -> unload
+		}
+	}
 	// release memory
 	rplLoaderHeap_codeArea2.free(rpl->regionMappingBase_text.GetPtr());
 	rpl->regionMappingBase_text = nullptr;
 
 	// for some reason freeing the data allocations causes a crash in MP10 on boot
-	//RPLLoader_FreeData(rpl, MEMPTR<void>(rpl->regionMappingBase_data).GetPtr());
-	//rpl->regionMappingBase_data = 0;
-	//RPLLoader_FreeData(rpl, MEMPTR<void>(rpl->regionMappingBase_loaderInfo).GetPtr());
-	//rpl->regionMappingBase_loaderInfo = 0;
-
+	if (!skipPPCCalls)
+	{
+		RPLLoader_FreeData(rpl, MEMPTR<void>(rpl->regionMappingBase_data).GetPtr());
+		rpl->regionMappingBase_data = 0;
+		RPLLoader_FreeData(rpl, MEMPTR<void>(rpl->regionMappingBase_loaderInfo).GetPtr());
+		rpl->regionMappingBase_loaderInfo = 0;
+	}
 	rpl->heapTrampolineArea.releaseAll();
 
 	// todo - remove from rplSymbolStorage_store
-
-	if (rpl->sectionTablePtr)
-	{
-		free(rpl->sectionTablePtr);
-		rpl->sectionTablePtr = nullptr;
-	}
 
 	// unload temp region
 	if (rpl->tempRegionPtr)
@@ -1825,15 +1840,7 @@ void RPLLoader_UnloadModule(RPLModule* rpl)
 	}
 
 	// remove from rpl module list
-	for (sint32 i = 0; i < rplModuleCount; i++)
-	{
-		if (rplModuleList[i] == rpl)
-		{
-			rplModuleList[i] = rplModuleList[rplModuleCount-1];
-			rplModuleCount--;
-			break;
-		}
-	}
+	std::erase(s_rplModuleList, rpl);
 
 	delete rpl;
 }
@@ -1841,9 +1848,9 @@ void RPLLoader_UnloadModule(RPLModule* rpl)
 void RPLLoader_FixModuleTLSIndex(RPLModule* rplLoaderContext)
 {
 	sint16 tlsModuleIndex = -1;
-	for (auto& dep : rplDependencyList)
+	for (auto& dep : s_rplDependencyList)
 	{
-		if (boost::iequals(rplLoaderContext->moduleName2, dep->modulename))
+		if (rplLoaderContext->moduleName == dep->moduleName)
 		{
 			tlsModuleIndex = dep->tlsModuleIndex;
 			break;
@@ -1856,29 +1863,29 @@ void RPLLoader_FixModuleTLSIndex(RPLModule* rplLoaderContext)
 void RPLLoader_Link()
 {
 	// calculate TLS index
-	for (sint32 i = 0; i < rplModuleCount; i++)
+	for (auto& module : s_rplModuleList)
 	{
-		if (rplModuleList[i]->isLinked)
+		if (module->isLinked)
 			continue;
-		RPLLoader_FixModuleTLSIndex(rplModuleList[i]);
+		RPLLoader_FixModuleTLSIndex(module);
 	}
 	// resolve relocs
-	for (sint32 i = 0; i < rplModuleCount; i++)
+	for (auto& module : s_rplModuleList)
 	{
-		if(rplModuleList[i]->isLinked)
+		if(module->isLinked)
 			continue;
-		RPLLoader_LinkSingleModule(rplModuleList[i], false);
+		RPLLoader_LinkSingleModule(module, false);
 	}
 	// resolve imports and load debug symbols
-	for (sint32 i = 0; i < rplModuleCount; i++)
+	for (auto& module : s_rplModuleList)
 	{
-		if (rplModuleList[i]->isLinked)
+		if (module->isLinked)
 			continue;
-		RPLLoader_LinkSingleModule(rplModuleList[i], true);
-		RPLLoader_LoadDebugSymbols(rplModuleList[i]);
-		rplModuleList[i]->isLinked = true; // mark as linked
-		GraphicPack2::NotifyModuleLoaded(rplModuleList[i]);
-		debuggerWindow_notifyModuleLoaded(rplModuleList[i]);
+		RPLLoader_LinkSingleModule(module, true);
+		RPLLoader_LoadDebugSymbols(module);
+		module->isLinked = true; // mark as linked
+		GraphicPack2::NotifyModuleLoaded(module);
+		g_debuggerDispatcher.NotifyModuleLoaded(module);
 	}
 }
 
@@ -1906,29 +1913,38 @@ bool RPLLoader_IsKnownCafeOSModule(std::string_view name)
 	return s_systemModules556.contains(nameLower);
 }
 
-// increment reference counter for module
-void RPLLoader_AddDependency(const char* name)
+COSModule* RPLLoader_GetHLECafeOSModule(std::string_view moduleName)
 {
-	cemu_assert(name[0] != '\0');
-	// if name includes a path, cut it off
-	const char* namePtr = name + strlen(name) - 1;
-	while (namePtr > name)
+	std::span<COSModule*> cosModules = GetCOSModules();
+	for (auto& module : cosModules)
 	{
-		if (*namePtr == '/')
-		{
-			namePtr++;
-			break;
-		}
-		namePtr--;
+		if (module->GetName() == moduleName)
+			return module;
 	}
-	name = namePtr;
-	// get module name from path
-	char moduleName[RPL_MODULE_NAME_LENGTH];
-	_RPLLoader_ExtractModuleNameFromPath(moduleName, name);
+	return nullptr;
+}
+
+bool RPLLoader_CanUseNativeSwkbd()
+{
+	bool hasSwkbdPack = fsc_doesFileExist("vol/storage_mlc01/sys/title/0005001b/1004f000/content/00/swkbd/swkbd.pack");
+	return hasSwkbdPack;
+}
+
+bool RPLLoader_CanUseNativeErrEula()
+{
+	bool hasErrEulaPack = fsc_doesFileExist("vol/storage_mlc01/sys/title/0005001b/10051000/content/00/erreula/erreula.pack");
+	return hasErrEulaPack;
+}
+
+// increment reference counter for module
+void RPLLoader_AddDependency(std::string_view name, bool isMainExecutable)
+{
+	cemu_assert(!name.empty());
+	std::string moduleName = _RPLLoader_ExtractModuleNameFromPath(name);
 	// check if dependency already exists
-	for (auto& dep : rplDependencyList)
+	for (auto& dep : s_rplDependencyList)
 	{
-		if (strcmp(moduleName, dep->modulename) == 0)
+		if (moduleName == dep->moduleName)
 		{
 			dep->referenceCount++;
 			return;
@@ -1936,7 +1952,8 @@ void RPLLoader_AddDependency(const char* name)
 	}
 	// add new entry
 	RPLDependency* newDependency = new RPLDependency();
-	strcpy(newDependency->modulename, moduleName);
+	newDependency->isMainExecutable = isMainExecutable;
+	newDependency->moduleName = moduleName;
 	newDependency->referenceCount = 1;
 	newDependency->coreinitHandle = rplLoader_currentHandleCounter;
 	newDependency->tlsModuleIndex = rplLoader_currentTlsModuleIndex;
@@ -1945,43 +1962,44 @@ void RPLLoader_AddDependency(const char* name)
 	rplLoader_currentHandleCounter++;
 	if (rplLoader_currentTlsModuleIndex == 0x7FFF)
 		cemuLog_log(LogType::Force, "RPLLoader: Exhausted TLS module indices pool");
-	// convert name to path/filename if it isn't already one
-	if (strchr(name, '.'))
+	if (moduleName.size() >= RPL_MODULE_PATH_LENGTH)
+		cemuLog_log(LogType::Force, "RPLLoader_AddDependency(): RPL module name too long \"{}\"", moduleName);
+	std::string fileName = moduleName;
+	fileName.append(isMainExecutable ? ".rpx" : ".rpl");
+	// load order:
+	// 1) cafeLibs (Cemu specific)
+	// 2) SLC /vol/system/title/00050010/1000400a/code (Cemu HLE modules)
+	// 3) The game's code directory
+	// note: Some games ship with copies of system RPLs which are never actually loaded since the SLC lookup takes precedence (Example games include MH3G which has erreula.rpl and swkbd.rpl, Disney Epic Mickey 2 which comes with erreula.rpl)
+	const auto cafeLibsFilePath = ActiveSettings::GetUserDataPath("cafeLibs/{}", fileName);
+	std::error_code ec;
+	bool rplExistsInCafeLibs = fs::exists(cafeLibsFilePath, ec) && ActiveSettings::LoadSharedLibrariesEnabled(); // load from cafeLibs only if the option is enabled
+	bool isBlacklisted = false;
+	if (rplExistsInCafeLibs)
 	{
-		strcpy_s(newDependency->filepath, name);
+		if (newDependency->moduleName == "swkbd" && !RPLLoader_CanUseNativeSwkbd())
+			isBlacklisted = true;
+		if (newDependency->moduleName == "erreula" && !RPLLoader_CanUseNativeErrEula())
+			isBlacklisted = true;
 	}
-	else
-	{
-		strcpy_s(newDependency->filepath, name);
-		strcat_s(newDependency->filepath, ".rpl");
-	}
-	newDependency->filepath[RPL_MODULE_PATH_LENGTH - 1] = '\0';
-	rplDependencyList.push_back(newDependency);
+	if (isBlacklisted)
+		cemuLog_log(LogType::Force, "Game tried to load {}.rpl from cafeLibs/ but the necessary MLC data files are not present. Using Cemu's implementation instead", moduleName);
+	if (!rplExistsInCafeLibs || isBlacklisted)
+		newDependency->rplHLEModule = RPLLoader_GetHLECafeOSModule(moduleName);
+	s_rplDependencyList.push_back(newDependency);
 }
 
 // decrement reference counter for dependency by module path
-void RPLLoader_RemoveDependency(const char* name)
+void RPLLoader_RemoveDependency(std::string_view name)
 {
-	cemu_assert(*name != '\0');
-	// if name includes a path, cut it off
-	const char* namePtr = name + strlen(name) - 1;
-	while (namePtr > name)
-	{
-		if (*namePtr == '/')
-		{
-			namePtr++;
-			break;
-		}
-		namePtr--;
-	}
-	name = namePtr;
-	// get module name from path
-	char moduleName[RPL_MODULE_NAME_LENGTH];
-	_RPLLoader_ExtractModuleNameFromPath(moduleName, name);
+	cemu_assert_debug(!name.empty());
+	if (name.empty())
+		return;
+	std::string moduleName = _RPLLoader_ExtractModuleNameFromPath(name);
 	// find dependency and decrement ref count
-	for (auto& dep : rplDependencyList)
+	for (auto& dep : s_rplDependencyList)
 	{
-		if (strcmp(moduleName, dep->modulename) == 0)
+		if (dep->moduleName == moduleName)
 		{
 			dep->referenceCount--;
 			return;
@@ -1991,11 +2009,12 @@ void RPLLoader_RemoveDependency(const char* name)
 
 bool RPLLoader_HasDependency(std::string_view name)
 {
-	char moduleName[RPL_MODULE_NAME_LENGTH];
-	_RPLLoader_ExtractModuleNameFromPath(moduleName, name);
-	for (const auto& dep : rplDependencyList)
+	if (name.empty())
+		return false;
+	std::string moduleName = _RPLLoader_ExtractModuleNameFromPath(name);
+	for (const auto& dep : s_rplDependencyList)
 	{
-		if (strcmp(moduleName, dep->modulename) == 0)
+		if (dep->moduleName == moduleName)
 			return true;
 	}
 	return false;
@@ -2004,7 +2023,7 @@ bool RPLLoader_HasDependency(std::string_view name)
 // decrement reference counter for dependency by module handle
 void RPLLoader_RemoveDependency(uint32 handle)
 {
-	for (auto& dep : rplDependencyList)
+	for (auto& dep : s_rplDependencyList)
 	{
 		if (dep->coreinitHandle == handle)
 		{
@@ -2016,15 +2035,25 @@ void RPLLoader_RemoveDependency(uint32 handle)
 	}
 }
 
+RPLDependency* RPLLoader_GetDependencyByRPLModule(RPLModule* rpl)
+{
+	cemu_assert_debug(rpl);
+	for (auto& dep : s_rplDependencyList)
+	{
+		if (dep->rplLoaderContext == rpl)
+			return dep;
+	}
+	cemu_assert_suspicious(); // should never happen. Modules get loaded via dependency tracking so a dependency entry needs to exist
+	return nullptr;
+}
+
 uint32 RPLLoader_GetHandleByModuleName(const char* name)
 {
-	// get module name from path
-	char moduleName[RPL_MODULE_NAME_LENGTH];
-	_RPLLoader_ExtractModuleNameFromPath(moduleName, name);
+	std::string moduleName = _RPLLoader_ExtractModuleNameFromPath(name);
 	// search for existing dependency
-	for (auto& dep : rplDependencyList)
+	for (auto& dep : s_rplDependencyList)
 	{
-		if (strcmp(moduleName, dep->modulename) == 0)
+		if (dep->moduleName == moduleName)
 		{
 			cemu_assert_debug(dep->loadAttempted);
 			if (!dep->isCafeOSModule && !dep->rplLoaderContext)
@@ -2035,6 +2064,16 @@ uint32 RPLLoader_GetHandleByModuleName(const char* name)
 	return RPL_INVALID_HANDLE;
 }
 
+const std::string RPLLoader_GetModuleNameByHandle(uint32 handle)
+{
+	for (auto& dep : s_rplDependencyList)
+	{
+		if (dep->coreinitHandle == handle)
+			return dep->moduleName;
+	}
+	return "";
+}
+
 uint32 RPLLoader_GetMaxTLSModuleIndex()
 {
 	return rplLoader_currentTlsModuleIndex - 1;
@@ -2043,7 +2082,7 @@ uint32 RPLLoader_GetMaxTLSModuleIndex()
 bool RPLLoader_GetTLSDataByTLSIndex(sint16 tlsModuleIndex, uint8** tlsData, sint32* tlsSize)
 {
 	RPLModule* rplLoaderContext = nullptr;
-	for (auto& dep : rplDependencyList)
+	for (auto& dep : s_rplDependencyList)
 	{
 		if (dep->tlsModuleIndex == tlsModuleIndex)
 		{
@@ -2061,10 +2100,10 @@ bool RPLLoader_GetTLSDataByTLSIndex(sint16 tlsModuleIndex, uint8** tlsData, sint
 	return true;
 }
 
-bool RPLLoader_LoadFromVirtualPath(RPLDependency* dependency, char* filePath)
+bool RPLLoader_LoadFromVirtualPath(RPLDependency* dependency, std::string_view filePath)
 {
 	uint32 rplSize = 0;
-	uint8* rplData = fsc_extractFile(filePath, &rplSize);
+	uint8* rplData = fsc_extractFile(std::string(filePath).c_str(), &rplSize);
 	if (rplData)
 	{
 		cemuLog_logDebug(LogType::Force, "Loading: {}", filePath);
@@ -2075,52 +2114,49 @@ bool RPLLoader_LoadFromVirtualPath(RPLDependency* dependency, char* filePath)
 	return false;
 }
 
+std::span<COSModule*> GetCOSModules();
+
 void RPLLoader_LoadDependency(RPLDependency* dependency)
 {
-	dependency->loadAttempted = true;
+	// if its a HLE module then notify that it has been mapped
+	if (dependency->rplHLEModule)
+	{
+		dependency->rplHLEModule->RPLMapped();
+		// load chained dependencies
+		// this is necessary for something like HLE GX2.rpl which uses TCL.rpl functions
+		auto depList = dependency->rplHLEModule->GetDependencies();
+		for (const auto& dep : depList)
+			RPLLoader_AddDependency(dep);
+		return;
+	}
 	// check if module is already loaded
-	for (sint32 i = 0; i < rplModuleCount; i++)
+	for (auto& module : s_rplModuleList)
 	{
-		if(!boost::iequals(rplModuleList[i]->moduleName2, dependency->modulename))
+		if (module->moduleName != dependency->moduleName)
 			continue;
-		dependency->rplLoaderContext = rplModuleList[i];
+		dependency->rplLoaderContext = module;
 		return;
 	}
-	char filePath[RPL_MODULE_PATH_LENGTH];
-	// check if path is absolute
-	if (dependency->filepath[0] == '/')
+	// attempt to load RPLs from Cemu's /cafeLibs/ directory first
+	std::string rplFilename = dependency->moduleName;
+	rplFilename.append(dependency->isMainExecutable ? ".rpx" : ".rpl");
+	if (ActiveSettings::LoadSharedLibrariesEnabled() && !dependency->isMainExecutable)
 	{
-		strcpy_s(filePath, dependency->filepath);
-		RPLLoader_LoadFromVirtualPath(dependency, filePath);
-		return;
-	}
-	// attempt to load rpl from code directory of current title
-	strcpy_s(filePath, "/internal/current_title/code/");
-	strcat_s(filePath, dependency->filepath);
-	// except if it is blacklisted
-	bool isBlacklisted = false;
-	if (boost::iequals(dependency->filepath, "erreula.rpl"))
-	{
-		if (fsc_doesFileExist(filePath))
-			isBlacklisted = true;
-	}
-	if (isBlacklisted)
-		cemuLog_log(LogType::Force, fmt::format("Game tried to load \"{}\" but it is blacklisted (using Cemu's implementation instead)", filePath));
-	else if (RPLLoader_LoadFromVirtualPath(dependency, filePath))
-		return;
-	// attempt to load rpl from Cemu's /cafeLibs/ directory
-	if (ActiveSettings::LoadSharedLibrariesEnabled())
-	{
-		const auto filePath = ActiveSettings::GetUserDataPath("cafeLibs/{}", dependency->filepath);
-		auto fileData = FileStream::LoadIntoMemory(filePath);
+		const auto cafeLibsFilePath = ActiveSettings::GetUserDataPath("cafeLibs/{}", rplFilename);
+		auto fileData = FileStream::LoadIntoMemory(cafeLibsFilePath);
 		if (fileData)
 		{
-			cemuLog_log(LogType::Force, "Loading RPL: /cafeLibs/{}", dependency->filepath);
-			dependency->rplLoaderContext = RPLLoader_LoadFromMemory(fileData->data(), fileData->size(),
-																	dependency->filepath);
+			cemuLog_log(LogType::Force, "Loading RPL: /cafeLibs/{}", rplFilename);
+			dependency->rplLoaderContext = RPLLoader_LoadFromMemory(fileData->data(), fileData->size(), rplFilename);
 			return;
 		}
 	}
+	// attempt to load rpl from code directory of current title
+	std::string rplPath = "/internal/current_title/code/";
+	rplPath.append(rplFilename);
+	if (RPLLoader_LoadFromVirtualPath(dependency, rplPath))
+		return;
+	cemuLog_logDebug(LogType::Force, "Failed to load dependency {}", rplFilename);
 }
 
 // loads and unloads modules based on the current dependency list
@@ -2130,9 +2166,9 @@ void RPLLoader_UpdateDependencies()
 	while (repeat)
 	{
 		repeat = false;
-		for(auto idx = 0; idx<rplDependencyList.size(); )
+		for(auto idx = 0; idx<s_rplDependencyList.size(); )
 		{
-			auto dependency = rplDependencyList[idx];
+			auto dependency = s_rplDependencyList[idx];
 			// debug_printf("DEP 0x%02x %s\n", dependency->referenceCount, dependency->modulename);
 			if(dependency->referenceCount == 0)
 			{
@@ -2140,11 +2176,21 @@ void RPLLoader_UpdateDependencies()
 				// todo - should we let HLE modules know if they are being unloaded?
 				if (dependency->rplLoaderContext)
 				{
-					RPLLoader_UnloadModule(dependency->rplLoaderContext);
+					RPLLoader_UnloadModule(dependency, false);
 					dependency->rplLoaderContext = nullptr;
 				}
+				else if (dependency->rplHLEModule)
+				{
+					dependency->rplHLEModule->rpl_entry(dependency->coreinitHandle, coreinit::RplEntryReason::Unloaded);
+					dependency->rplHLEModule->RPLUnmapped();
+					// untrack chained dependencies
+					auto depList = dependency->rplHLEModule->GetDependencies();
+					for (const auto& dep : depList)
+						RPLLoader_RemoveDependency(dep);
+				}
 				// remove from dependency list
-				rplDependencyList.erase(rplDependencyList.begin()+idx);
+				s_rplDependencyList.erase(s_rplDependencyList.begin()+idx);
+				delete dependency;
 				idx--;
 				repeat = true; // unload can effect reference count of other dependencies
 				break;
@@ -2152,18 +2198,31 @@ void RPLLoader_UpdateDependencies()
 			else if (!dependency->loadAttempted)
 			{
 				// load
-				if (dependency->rplLoaderContext == nullptr)
-				{
-					RPLLoader_LoadDependency(dependency);
-					repeat = true;
-					idx++;
-					break;
-				}
+				dependency->loadAttempted = true;
+				RPLLoader_LoadDependency(dependency);
+				repeat = true;
+				idx++;
+				break;
 			}
 			idx++;
 		}
 	}
 	RPLLoader_Link();
+}
+
+void RPLLoader_LoadCoreinit()
+{
+	RPLLoader_AddDependency("coreinit");
+	for (auto& dep : s_rplDependencyList)
+	{
+		if (dep->moduleName == "coreinit")
+		{
+			dep->loadAttempted = true;
+			RPLLoader_LoadDependency(dep);
+			return;
+		}
+	}
+	cemu_assert_suspicious();
 }
 
 void RPLLoader_SetMainModule(RPLModule* rplLoaderContext)
@@ -2174,7 +2233,7 @@ void RPLLoader_SetMainModule(RPLModule* rplLoaderContext)
 
 uint32 RPLLoader_GetMainModuleHandle()
 {
-	for (auto& dep : rplDependencyList)
+	for (auto& dep : s_rplDependencyList)
 	{
 		if (dep->rplLoaderContext == rplLoader_mainModule)
 		{
@@ -2187,54 +2246,85 @@ uint32 RPLLoader_GetMainModuleHandle()
 
 RPLModule* RPLLoader_FindModuleByCodeAddr(uint32 addr)
 {
-	for (sint32 i = 0; i < rplModuleCount; i++)
+	for (auto& module : s_rplModuleList)
 	{
-		uint32 startAddr = rplModuleList[i]->regionMappingBase_text.GetMPTR();
-		uint32 endAddr = rplModuleList[i]->regionMappingBase_text.GetMPTR() + rplModuleList[i]->regionSize_text;
+		uint32 startAddr = module->regionMappingBase_text.GetMPTR();
+		uint32 endAddr = module->regionMappingBase_text.GetMPTR() + module->regionSize_text;
 		if (addr >= startAddr && addr < endAddr)
-			return rplModuleList[i];
+			return module;
 	}
 	return nullptr;
 }
 
 RPLModule* RPLLoader_FindModuleByDataAddr(uint32 addr)
 {
-	for (sint32 i = 0; i < rplModuleCount; i++)
+	for (auto& module : s_rplModuleList)
 	{
 		// data
-		uint32 startAddr = rplModuleList[i]->regionMappingBase_data;
-		uint32 endAddr = rplModuleList[i]->regionMappingBase_data + rplModuleList[i]->regionSize_data;
+		uint32 startAddr = module->regionMappingBase_data;
+		uint32 endAddr = module->regionMappingBase_data + module->regionSize_data;
 		if (addr >= startAddr && addr < endAddr)
-			return rplModuleList[i];
+			return module;
 		// loaderinfo
-		startAddr = rplModuleList[i]->regionMappingBase_loaderInfo;
-		endAddr = rplModuleList[i]->regionMappingBase_loaderInfo + rplModuleList[i]->regionSize_loaderInfo;
+		startAddr = module->regionMappingBase_loaderInfo;
+		endAddr = module->regionMappingBase_loaderInfo + module->regionSize_loaderInfo;
 		if (addr >= startAddr && addr < endAddr)
-			return rplModuleList[i];
+			return module;
 	}
 	return nullptr;
 }
 
-RPLModule* RPLLoader_FindModuleByName(std::string module)
+RPLModule* RPLLoader_FindModuleByName(std::string moduleName)
 {
-	for (sint32 i = 0; i < rplModuleCount; i++)
+	for (auto& module : s_rplModuleList)
 	{
-		if (rplModuleList[i]->moduleName2 == module) return rplModuleList[i];
+		if (module->moduleName == moduleName) return module;
 	}
 	return nullptr;
 }
 
 void RPLLoader_CallEntrypoints()
 {
-	for (sint32 i = 0; i < rplModuleCount; i++)
+	// for HLE modules we need to check the dependency list
+	for (auto& dependency : s_rplDependencyList)
 	{
-		if( rplModuleList[i]->entrypointCalled )
+		if (!dependency->rplHLEModule)
 			continue;
-		uint32 moduleHandle = RPLLoader_GetHandleByModuleName(rplModuleList[i]->moduleName2.c_str());
-		MPTR entryPoint = RPLLoader_GetModuleEntrypoint(rplModuleList[i]);
-		PPCCoreCallback(entryPoint, moduleHandle, 1); // 1 -> load, 2 -> unload
-		rplModuleList[i]->entrypointCalled = true;
+		if (dependency->hleEntrypointCalled)
+			continue;
+		dependency->rplHLEModule->rpl_entry(dependency->coreinitHandle, coreinit::RplEntryReason::Loaded);
+		dependency->hleEntrypointCalled = true;
 	}
+	// iterate loaded RPL modules
+	for (size_t i = 0; i < s_rplModuleList.size(); i++)
+	{
+		RPLModule* module = s_rplModuleList[i];
+		if (module->entrypointCalled)
+			continue;
+		uint32 moduleHandle = RPLLoader_GetHandleByModuleName(module->moduleName.c_str());
+		MPTR entryPoint = RPLLoader_GetModuleEntrypoint(module);
+		PPCCoreCallback(entryPoint, moduleHandle, 1); // 1 -> load, 2 -> unload
+		module->entrypointCalled = true;
+	}
+}
+
+// calls the entrypoint of coreinit and marks it as called so that RPLLoader_CallEntrypoints() wont call it again later
+void RPLLoader_CallCoreinitEntrypoint()
+{
+	// for HLE modules we need to check the dependency list
+	for (auto& dependency : s_rplDependencyList)
+	{
+		if (dependency->moduleName != "coreinit")
+			continue;
+		if (!dependency->rplHLEModule)
+			continue;
+		if (dependency->hleEntrypointCalled)
+			continue;
+		dependency->rplHLEModule->rpl_entry(dependency->coreinitHandle, coreinit::RplEntryReason::Loaded);
+		dependency->hleEntrypointCalled = true;
+		return;
+	}
+	cemu_assert_unimplemented(); // coreinit.rpl present in cafelibs? We currently do not support native coreinit and no thread context exists yet to do a PPC call
 }
 
 void RPLLoader_NotifyControlPassedToApplication()
@@ -2247,7 +2337,7 @@ uint32 RPLLoader_FindModuleOrHLEExport(uint32 moduleHandle, bool isData, const c
 	// find dependency from handle
 	RPLModule* rplLoaderContext = nullptr;
 	RPLDependency* dependency = nullptr;
-	for (auto& dep : rplDependencyList)
+	for (auto& dep : s_rplDependencyList)
 	{
 		if (dep->coreinitHandle == moduleHandle)
 		{
@@ -2267,13 +2357,13 @@ uint32 RPLLoader_FindModuleOrHLEExport(uint32 moduleHandle, bool isData, const c
 		// attempt to find HLE export
 		if (isData)
 		{
-			MPTR weakExportAddr = osLib_getPointer(dependency->modulename, exportName);
+			MPTR weakExportAddr = osLib_getPointer(dependency->moduleName.c_str(), exportName);
 			cemu_assert_debug(weakExportAddr != 0xFFFFFFFF);
 			exportResult = weakExportAddr;
 		}
 		else
 		{
-			exportResult = rpl_mapHLEImport(rplLoaderContext, dependency->modulename, exportName, true);
+			exportResult = rpl_mapHLEImport(rplLoaderContext, dependency->moduleName.c_str(), exportName, true);
 		}
 	}
 
@@ -2282,22 +2372,30 @@ uint32 RPLLoader_FindModuleOrHLEExport(uint32 moduleHandle, bool isData, const c
 
 uint32 RPLLoader_GetSDA1Base()
 {
+	cemu_assert(!s_rplModuleList.empty()); // this should not be called before the main executable was loaded
 	return rplLoader_sdataAddr;
 }
 
 uint32 RPLLoader_GetSDA2Base()
 {
+	cemu_assert(!s_rplModuleList.empty());
 	return rplLoader_sdata2Addr;
 }
 
-RPLModule** RPLLoader_GetModuleList()
+std::span<RPLModule*> RPLLoader_GetModuleList()
 {
-	return rplModuleList;
+	return s_rplModuleList;
 }
 
-sint32 RPLLoader_GetModuleCount()
+RPLModule* RPLLoader_GetModuleByName(std::string_view name) 
 {
-	return rplModuleCount;
+	std::string normalizedName = _RPLLoader_ExtractModuleNameFromPath(name);
+	for (auto& module : s_rplModuleList)
+	{
+		if (module->moduleName == normalizedName)
+			return module;
+	}
+	return nullptr;
 }
 
 template<typename TAddr, typename TSize>
@@ -2376,12 +2474,30 @@ void RPLLoader_ReleaseCodeCaveMem(MEMPTR<void> addr)
 	heapCodeCaveArea.free(addr.GetMPTR());
 }
 
-void RPLLoader_ResetState()
+void RPLLoader_UnloadAll()
 {
 	// unload all RPL modules
-	while (rplModuleCount > 0)
-		RPLLoader_UnloadModule(rplModuleList[0]);
-	rplDependencyList.clear();
+	while (s_rplModuleList.size() > 0)
+	{
+		RPLDependency* dep = RPLLoader_GetDependencyByRPLModule(s_rplModuleList[0]);
+		RPLLoader_UnloadModule(dep, true);
+	}
+	// notify every remaining HLE module its unloaded and unmapped
+	// and do it in reverse order so that coreinit comes last
+	RPLLoader_RemoveDependency("coreinit"); // undo manual ref count from RPLLoader_LoadCoreinit()
+	for (sint32 i = (sint32)s_rplDependencyList.size()-1; i>=0; i--)
+	{
+		RPLDependency* dependency = s_rplDependencyList[i];
+		cemu_assert_debug(dependency->referenceCount >= 0); // sanity check for ref count
+		if (!dependency->rplHLEModule)
+			continue;
+		if (dependency->hleEntrypointCalled) // this can be false if Cemu is exited right after adding dependencies and before they are actually called
+			dependency->rplHLEModule->rpl_entry(dependency->coreinitHandle, coreinit::RplEntryReason::Unloaded);
+		dependency->rplHLEModule->RPLUnmapped();
+	}
+	for (auto* dependency : s_rplDependencyList)
+		delete dependency;
+	s_rplDependencyList.clear();
 	// unload all remaining symbols
 	rplSymbolStorage_unloadAll();
 	// free all code imports
