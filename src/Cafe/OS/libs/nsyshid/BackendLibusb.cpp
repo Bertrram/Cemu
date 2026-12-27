@@ -1,20 +1,99 @@
 #include "BackendLibusb.h"
+#include "util/helpers/helpers.h"
 
 // for timeval
 #ifdef _WIN32
 #include <WinSock2.h>
+#include <cfgmgr32.h>
+#include "Whitelist.h"
 #else
 #include <sys/time.h>
 #endif
 
 namespace nsyshid::backend::libusb
 {
+#if BOOST_OS_WINDOWS
+	// Whether a device this backend would take is plugged in, by the ids Windows keeps of its devices, which asks nothing of
+	// the devices themselves. libusb asks every one of them as it starts and lists them, and a device that doesn't answer
+	// keeps the title from starting: with a gamepad (146b:0603) plugged in, Giants stopped there
+	static bool IsWhitelistedDevicePresent()
+	{
+		constexpr ULONG filter = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+		std::vector<wchar_t> ids;
+		CONFIGRET ret;
+		do
+		{
+			ULONG length = 0;
+			ret = CM_Get_Device_ID_List_SizeW(&length, L"USB", filter);
+			if (ret != CR_SUCCESS)
+				break;
+			ids.assign(length + 2, L'\0');
+			ret = CM_Get_Device_ID_ListW(L"USB", ids.data(), length, filter);
+		}
+		while (ret == CR_BUFFER_SMALL); // one was plugged in between the two calls
+		if (ret != CR_SUCCESS)
+		{
+			cemuLog_logOnce(LogType::Force, "nsyshid::BackendLibusb: Windows can't say which USB devices are plugged in: {}", ret);
+			return true;
+		}
+
+		const auto wanted = Whitelist::GetInstance().GetDevices();
+		// the ids follow each other, each ended by a zero, with an empty one last
+		for (const wchar_t* id = ids.data(); *id; id += wcslen(id) + 1)
+		{
+			for (const auto& [vendorId, productId] : wanted)
+			{
+				const std::wstring prefix = fmt::format(L"USB\\VID_{:04X}&PID_{:04X}", vendorId, productId);
+				if (_wcsnicmp(id, prefix.c_str(), prefix.size()) == 0)
+					return true;
+			}
+		}
+		return false;
+	}
+
+	// Starts libusb once a device for it is plugged in while the title runs
+	void BackendLibusb::WaitForWhitelistedDevice()
+	{
+		SetThreadName("nsyshid-wait");
+		// a device is on Windows' list a moment before it can be used
+		bool wasPresent = false;
+		while (!m_waitThreadStop)
+		{
+			// not before OnAttach is done, which would find libusb half started
+			const bool isPresent = IsBackendAttached() && IsWhitelistedDevicePresent();
+			if (isPresent && wasPresent)
+			{
+				StartLibusb();
+				if (m_ctx)
+					AttachVisibleDevices();
+				return;
+			}
+			wasPresent = isPresent;
+			for (int i = 0; i < 10 && !m_waitThreadStop; i++)
+				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
+	}
+#endif
+
 	BackendLibusb::BackendLibusb()
 		: m_ctx(nullptr),
 		  m_initReturnCode(0),
 		  m_callbackRegistered(false),
 		  m_hotplugCallbackHandle(0),
 		  m_hotplugThreadStop(false)
+	{
+#if BOOST_OS_WINDOWS
+		if (!IsWhitelistedDevicePresent())
+		{
+			cemuLog_log(LogType::Force, "nsyshid: no portal or base plugged in, so USB devices are not listed until one is");
+			m_waitThread = std::thread(&BackendLibusb::WaitForWhitelistedDevice, this);
+			return;
+		}
+#endif
+		StartLibusb();
+	}
+
+	void BackendLibusb::StartLibusb()
 	{
 		m_initReturnCode = libusb_init(&m_ctx);
 		if (m_initReturnCode < 0)
@@ -79,6 +158,10 @@ namespace nsyshid::backend::libusb
 
 	void BackendLibusb::AttachVisibleDevices()
 	{
+		// still waiting for a device to start libusb for
+		if (!m_ctx)
+			return;
+
 		// add all currently connected devices
 		libusb_device** devices;
 		ssize_t deviceCount = libusb_get_device_list(m_ctx, &devices);
@@ -90,6 +173,9 @@ namespace nsyshid::backend::libusb
 		libusb_device* dev;
 		for (int i = 0; (dev = devices[i]) != nullptr; i++)
 		{
+			// the hotplug thread may have been first
+			if (FindLibusbDevice(dev))
+				continue;
 			auto device = CheckAndCreateDevice(dev);
 			if (device != nullptr)
 			{
@@ -188,6 +274,11 @@ namespace nsyshid::backend::libusb
 
 	BackendLibusb::~BackendLibusb()
 	{
+#if BOOST_OS_WINDOWS
+		m_waitThreadStop = true;
+		if (m_waitThread.joinable())
+			m_waitThread.join();
+#endif
 		if (m_callbackRegistered)
 		{
 			m_hotplugThreadStop = true;
