@@ -262,7 +262,8 @@ void createCrashlog(EXCEPTION_POINTERS* e, PCONTEXT context)
 		fs::copy_file(ActiveSettings::GetUserDataPath("log.txt"), p, ec);
 	}
 
-	exit(0);
+	// exit() would clean up while the game's threads still run, which breaks memory and ends in a second crash
+	TerminateProcess(GetCurrentProcess(), e->ExceptionRecord->ExceptionCode);
 
 	return;
 }
