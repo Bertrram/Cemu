@@ -9,10 +9,11 @@ namespace ButtonIcons
 {
 	// these can be called from any thread and take effect as the current frame ends
 	bool Show(const fs::path& file); // false when the file can't be read or isn't a set of button icons
-	void ShowOwn();
+	void ShowOwn(); // also ends what Save still waits for
 
 	// Saves the title's own textures with these hashes (ButtonIconSet::Hash of the first level), for the launcher to paint
-	// its buttons in: each once, as soon as the title has loaded it. Replaces what an earlier call still waits for.
+	// its buttons in: each once, as soon as the title has loaded it. Replaces what an earlier call still waits for,
+	// and gives up after half an hour, as every texture has to be looked at meanwhile.
 	// The file is <hash>.tex, all numbers u32 and little-endian:
 	//   "OTEX", version (1), width, height, hardware format, hardware tiling, swizzle, number of mips with the first level,
 	//   image size, mip size, then the image and the mips as they lie in the title's memory
@@ -22,6 +23,8 @@ namespace ButtonIcons
 	{
 		bool showing;
 		uint32 textures; // how many textures were replaced since the set was shown
+		uint32 waiting;	 // how many textures are still to be saved
+		uint32 failed;	 // how many of those last asked for couldn't be written
 	};
 	Status GetStatus();
 

@@ -10,11 +10,13 @@ namespace ButtonIcons
 {
 	constexpr uint64 MAX_SET_SIZE = 64 * 1024 * 1024;
 	constexpr sint32 MAX_SAVED_LEVEL = 4 * 1024 * 1024; // larger ones are no button pictures and aren't worth the time to hash
+	constexpr std::chrono::minutes SAVE_WITHIN{30}; // every texture is hashed while one is waited for, and another edition may never load it
 
 	struct SaveRequest
 	{
 		fs::path folder;
 		std::unordered_set<uint64> hashes;
+		std::chrono::steady_clock::time_point until;
 	};
 
 	// what another thread asked for, waiting for the end of the frame
@@ -25,6 +27,8 @@ namespace ButtonIcons
 
 	static std::atomic_bool s_showing{false};
 	static std::atomic_uint32_t s_textureCount{0};
+	static std::atomic_uint32_t s_waitingCount{0};
+	static std::atomic_uint32_t s_failedCount{0};
 
 	// the rest is only touched by the Latte thread
 	static std::shared_ptr<const ButtonIconSet> s_set;
@@ -61,19 +65,23 @@ namespace ButtonIcons
 	{
 		std::scoped_lock lock(s_requestMutex);
 		s_requestedSet = nullptr;
+		s_requestedSave = SaveRequest{}; // an empty one ends what is waited for
 		s_hasRequest = true;
 	}
 
 	void Save(const fs::path& folder, std::unordered_set<uint64> hashes)
 	{
 		std::scoped_lock lock(s_requestMutex);
-		s_requestedSave = SaveRequest{folder, std::move(hashes)};
+		s_requestedSave = SaveRequest{folder, std::move(hashes), std::chrono::steady_clock::now() + SAVE_WITHIN};
 		s_hasRequest = true;
 	}
 
 	Status GetStatus()
 	{
-		return {s_showing, s_textureCount};
+		std::scoped_lock lock(s_requestMutex);
+		if (s_requestedSave)
+			return {s_showing, s_textureCount, (uint32)s_requestedSave->hashes.size(), 0};
+		return {s_showing, s_textureCount, s_waitingCount, s_failedCount};
 	}
 
 	static LatteTextureLoaderCtx GetLevel(const LatteTexture* texture, uint32 mipIndex)
@@ -106,7 +114,12 @@ namespace ButtonIcons
 		file.insert(file.end(), image.begin(), image.end());
 		file.insert(file.end(), mips.begin(), mips.end());
 		if (!FileStream::WriteFileAtomic(s_save.folder / fmt::format("{:016x}.tex", hash), file))
+		{
+			// not tried again, as that would be at every load. The launcher sees it in the status and can ask again
+			s_failedCount++;
 			cemuLog_log(LogType::Force, "Button icons: cannot save texture {:016x}", hash);
+		}
+		s_waitingCount = (uint32)s_save.hashes.size();
 	}
 
 	void ReplaceInput(const LatteTexture* texture, LatteTextureLoaderCtx& loader, uint32 sliceIndex, uint32 mipIndex)
@@ -146,6 +159,12 @@ namespace ButtonIcons
 			set = std::exchange(s_requestedSet, std::nullopt);
 			save = std::exchange(s_requestedSave, std::nullopt);
 			s_hasRequest = false;
+			if (save)
+			{
+				s_save = std::move(*save);
+				s_waitingCount = (uint32)s_save.hashes.size();
+				s_failedCount = 0;
+			}
 		}
 		const std::shared_ptr<const ButtonIconSet> before = s_set;
 		if (set)
@@ -156,8 +175,6 @@ namespace ButtonIcons
 			s_textureCount = 0;
 			s_showing = s_set != nullptr;
 		}
-		if (save)
-			s_save = std::move(*save);
 
 		// what the title has loaded already
 		for (LatteTexture* texture : LatteTexture::GetAllTextures())
@@ -176,6 +193,12 @@ namespace ButtonIcons
 	{
 		if (s_hasRequest)
 			HandleRequest();
+		if (!s_save.hashes.empty() && std::chrono::steady_clock::now() >= s_save.until)
+		{
+			cemuLog_log(LogType::Force, "Button icons: {} of the textures asked for were never loaded", s_save.hashes.size());
+			s_save = {};
+			s_waitingCount = 0;
+		}
 	}
 
 	void Shutdown()
@@ -190,5 +213,7 @@ namespace ButtonIcons
 		s_lastMatch = nullptr;
 		s_showing = false;
 		s_textureCount = 0;
+		s_waitingCount = 0;
+		s_failedCount = 0;
 	}
 } // namespace ButtonIcons

@@ -251,15 +251,16 @@ namespace nsyshid::SkylanderPortalIPC
 	}
 
 	// "icons <file>" shows the button pictures in the file instead of the title's own, "icons own" the title's, and "icons"
-	// alone answers how many were replaced since. They stay after the connection is closed and until the title ends.
-	// "icons save" saves the title's own pictures that a launcher makes such a file from
+	// alone answers how many were replaced since, how many are still to be saved and how many couldn't be. They stay after
+	// the connection is closed and until the title ends.
+	// "icons save" saves the title's own pictures that a launcher makes such a file from, until "icons own" or for half an hour
 	static std::string HandleIcons(std::string_view argument)
 	{
 		constexpr std::string_view SAVE_PREFIX = "save ";
 		if (argument.empty())
 		{
 			const ButtonIcons::Status status = ButtonIcons::GetStatus();
-			return fmt::format("ok {} textures {}\n", status.showing ? "shown" : "own", status.textures);
+			return fmt::format("ok {} textures {} waiting {} failed {}\n", status.showing ? "shown" : "own", status.textures, status.waiting, status.failed);
 		}
 		if (argument == "own")
 		{
