@@ -1,66 +1,55 @@
 #include "Cafe/HW/Latte/Core/ButtonIcons.h"
 #include "Cafe/HW/Latte/Core/ButtonIconSet.h"
-#include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
-#include "Cafe/HW/Latte/Core/LatteBufferCache.h"
-#include "Cafe/HW/Latte/Renderer/Renderer.h"
-#include "Cafe/HW/Latte/Core/LatteIndices.h"
-#include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/Core/LatteTextureLoader.h"
-#include "Cafe/HW/Latte/ISA/RegDefines.h"
 #include "Common/FileStream.h"
+
+void LatteTextureLoader_begin(LatteTextureLoaderCtx* textureLoader, uint32 sliceIndex, uint32 mipIndex, MPTR physImagePtr, MPTR physMipPtr, Latte::E_GX2SURFFMT format, Latte::E_DIM dim, uint32 width, uint32 height, uint32 depth, uint32 mipLevels, uint32 pitch, Latte::E_HWTILEMODE tileMode, uint32 swizzle);
 
 namespace ButtonIcons
 {
-	constexpr uint32 MAX_RECORDED_INDICES = 6000;
-	constexpr uint32 MAX_RECORDED_VERTICES = 4096;
-	constexpr uint32 MAX_RECORDED_LEVEL = 4 * 1024 * 1024;
-	constexpr size_t MAX_RECORDS = 20000;
-	constexpr size_t MAX_SET_SIZE = 64 * 1024 * 1024;
+	constexpr uint64 MAX_SET_SIZE = 64 * 1024 * 1024;
+	constexpr sint32 MAX_SAVED_LEVEL = 4 * 1024 * 1024; // larger ones are no button pictures and aren't worth the time to hash
+
+	struct SaveRequest
+	{
+		fs::path folder;
+		std::unordered_set<uint64> hashes;
+	};
 
 	// what another thread asked for, waiting for the end of the frame
 	static std::mutex s_requestMutex;
 	static std::atomic_bool s_hasRequest{false};
 	static std::optional<std::shared_ptr<const ButtonIconSet>> s_requestedSet;
-	static std::optional<fs::path> s_requestedRecording;
+	static std::optional<SaveRequest> s_requestedSave;
 
 	static std::atomic_bool s_showing{false};
 	static std::atomic_uint32_t s_textureCount{0};
-	static std::atomic_uint32_t s_meshCount{0};
 
 	// the rest is only touched by the Latte thread
 	static std::shared_ptr<const ButtonIconSet> s_set;
+	static SaveRequest s_save;
 
 	// a texture's first level is always loaded before its others, and that is the one it is known by
 	static const LatteTexture* s_lastTexture;
 	static const ButtonIconSet::Texture* s_lastMatch;
 
-	// A mesh has no copy of its own to change as a texture has, so the title's is written over. The title's bytes are kept
-	// to be put back, unless it has used the memory for something else by then
-	struct Overwrite
-	{
-		MPTR address;
-		std::vector<uint8> original;
-		std::vector<uint8> replacement;
-	};
-	static std::vector<Overwrite> s_waitingOverwrites;
-	static std::vector<Overwrite> s_overwrites;
-
-	static fs::path s_recordFolder;
-	static std::unique_ptr<FileStream> s_recordList;
-	static std::unordered_set<uint64> s_recorded;
-	static std::optional<uint64> s_recordedTexture; // the texture whose further levels are still to come
-
 	bool Show(const fs::path& file)
 	{
 		std::error_code ec;
-		if (!fs::is_regular_file(file, ec) || fs::file_size(file, ec) > MAX_SET_SIZE)
+		if (!fs::is_regular_file(file, ec))
 			return false;
-		const auto data = FileStream::LoadIntoMemory(file);
-		if (!data)
+		std::unique_ptr<FileStream> stream(FileStream::openFile2(file));
+		if (!stream)
+			return false;
+		const uint64 size = stream->GetSize();
+		if (size > MAX_SET_SIZE)
+			return false;
+		std::vector<uint8> data(size);
+		if (stream->readData(data.data(), (uint32)size) != size)
 			return false;
 		auto set = std::make_shared<ButtonIconSet>();
-		if (!set->Parse(*data))
+		if (!set->Parse(data))
 			return false;
 		std::scoped_lock lock(s_requestMutex);
 		s_requestedSet = std::move(set);
@@ -75,57 +64,63 @@ namespace ButtonIcons
 		s_hasRequest = true;
 	}
 
-	void Record(const fs::path& folder)
+	void Save(const fs::path& folder, std::unordered_set<uint64> hashes)
 	{
 		std::scoped_lock lock(s_requestMutex);
-		s_requestedRecording = folder;
+		s_requestedSave = SaveRequest{folder, std::move(hashes)};
 		s_hasRequest = true;
 	}
 
 	Status GetStatus()
 	{
-		return {s_showing, s_textureCount, s_meshCount};
+		return {s_showing, s_textureCount};
 	}
 
-	static bool IsNewRecord(uint64 hash)
+	static LatteTextureLoaderCtx GetLevel(const LatteTexture* texture, uint32 mipIndex)
 	{
-		return s_recorded.size() < MAX_RECORDS && s_recorded.insert(hash).second;
+		LatteTextureLoaderCtx level{};
+		LatteTextureLoader_begin(&level, 0, mipIndex, texture->physAddress, texture->physMipAddress, texture->format, texture->dim, texture->width, texture->height, texture->depth, texture->mipLevels, texture->pitch, texture->tileMode, texture->swizzle);
+		return level;
 	}
 
-	static void SaveRecord(uint64 hash, std::string_view name, const uint8* data, uint32 size)
+	static void SaveIfWanted(const LatteTexture* texture, const LatteTextureLoaderCtx& firstLevel)
 	{
-		if (std::unique_ptr<FileStream> file(FileStream::createFile2(s_recordFolder / fmt::format("{:016x}-{}.bin", hash, name))); file)
-			file->writeData(data, size);
-	}
-
-	static void RecordTexture(const LatteTexture* texture, const LatteTextureLoaderCtx& loader)
-	{
-		const uint32 format = (uint32)Latte::GetHWFormat(texture->format);
-		const uint32 size = loader.maxOffsetOutdated;
-		const uint64 hash = ButtonIconSet::Hash(loader.inputData, size);
-		if (!IsNewRecord(hash))
+		if (firstLevel.maxOffsetOutdated > MAX_SAVED_LEVEL)
 			return;
-		s_recordList->writeLine(fmt::format("texture {}x{} format {:02x} mips {} tiling {} swizzle {:03x} size {} hash {:016x}",
-											texture->width, texture->height, format, texture->mipLevels, (uint32)texture->tileMode, texture->swizzle & 0x700, size, hash).c_str());
-		if (size > MAX_RECORDED_LEVEL)
+		const uint64 hash = ButtonIconSet::Hash(firstLevel.inputData, firstLevel.maxOffsetOutdated);
+		if (s_save.hashes.erase(hash) == 0)
 			return;
-		SaveRecord(hash, "level0", loader.inputData, size);
-		s_recordedTexture = hash;
+
+		const std::span<const uint8> image(firstLevel.inputData, firstLevel.maxOffsetOutdated);
+		std::vector<uint8> mips;
+		for (sint32 mipIndex = 1; mipIndex < texture->mipLevels; mipIndex++)
+		{
+			const LatteTextureLoaderCtx level = GetLevel(texture, mipIndex);
+			mips.resize(std::max<size_t>(mips.size(), (size_t)level.levelOffset + level.maxOffsetOutdated));
+			std::memcpy(mips.data() + level.levelOffset, level.inputData, level.maxOffsetOutdated);
+		}
+
+		const std::array<uint32, 10> header{0x5845544F, 1, (uint32)texture->width, (uint32)texture->height, (uint32)Latte::GetHWFormat(texture->format), (uint32)texture->tileMode,
+											texture->swizzle & 0x700, (uint32)texture->mipLevels, (uint32)image.size(), (uint32)mips.size()};
+		std::vector<uint8> file((const uint8*)header.data(), (const uint8*)(header.data() + header.size()));
+		file.insert(file.end(), image.begin(), image.end());
+		file.insert(file.end(), mips.begin(), mips.end());
+		if (!FileStream::WriteFileAtomic(s_save.folder / fmt::format("{:016x}.tex", hash), file))
+			cemuLog_log(LogType::Force, "Button icons: cannot save texture {:016x}", hash);
 	}
 
 	void ReplaceInput(const LatteTexture* texture, LatteTextureLoaderCtx& loader, uint32 sliceIndex, uint32 mipIndex)
 	{
-		if (!s_set && !s_recordList) [[likely]]
+		if (!s_set && s_save.hashes.empty()) [[likely]]
 			return;
 		if (mipIndex == 0)
 		{
 			s_lastTexture = texture;
 			s_lastMatch = nullptr;
-			s_recordedTexture.reset();
 			if (texture->dim != Latte::E_DIM::DIM_2D || sliceIndex != 0 || texture->isDepth || loader.physAddress == MPTR_NULL)
 				return;
-			if (s_recordList)
-				RecordTexture(texture, loader);
+			if (!s_save.hashes.empty())
+				SaveIfWanted(texture, loader);
 			if (!s_set)
 				return;
 			s_lastMatch = s_set->FindTexture(texture->width, texture->height, (uint32)Latte::GetHWFormat(texture->format), loader.inputData, loader.maxOffsetOutdated);
@@ -136,174 +131,49 @@ namespace ButtonIcons
 			}
 			return;
 		}
-		if (s_lastTexture != texture)
-			return;
-		if (s_recordList && s_recordedTexture)
-			SaveRecord(*s_recordedTexture, fmt::format("level{}", mipIndex), loader.inputData, loader.maxOffsetOutdated);
-		if (!s_lastMatch)
+		if (s_lastTexture != texture || !s_lastMatch)
 			return;
 		if ((size_t)loader.levelOffset + loader.maxOffsetOutdated <= s_lastMatch->mips.size())
 			loader.inputData = const_cast<uint8*>(s_lastMatch->mips.data()) + loader.levelOffset;
 	}
 
-	static MPTR GetVertexAddress(uint32 buffer, uint32 baseVertex, uint32& stride)
+	static void HandleRequest()
 	{
-		const uint32* registers = LatteGPUState.contextRegister + mmSQ_VTX_ATTRIBUTE_BLOCK_START + buffer * 7;
-		stride = (registers[2] >> 11) & 0xFFFF;
-		return registers[0] == MPTR_NULL ? MPTR_NULL : registers[0] + baseVertex * stride;
-	}
-
-	static void RecordMesh(uint32 indexCount, MPTR indices, uint32 baseVertex)
-	{
-		const LatteFetchShader* fetchShader = LatteSHRC_GetActiveFetchShader();
-		if (!fetchShader || indexCount > MAX_RECORDED_INDICES)
-			return;
-		const uint8* indexData = memory_getPointerFromPhysicalOffset(indices);
-		uint32 vertexCount = 0;
-		for (uint32 i = 0; i < indexCount; i++)
-			vertexCount = std::max<uint32>(vertexCount, (indexData[i * 2] << 8 | indexData[i * 2 + 1]) + 1);
-		if (vertexCount > MAX_RECORDED_VERTICES)
-			return;
-		const uint64 indexHash = ButtonIconSet::Hash(indexData, indexCount * 2);
-		if (!IsNewRecord(indexHash))
-			return;
-		std::string line = fmt::format("mesh indices {} vertices {} hash {:016x}", indexCount, vertexCount, indexHash);
-		SaveRecord(indexHash, "indices", indexData, indexCount * 2);
-		for (const auto& group : fetchShader->bufferGroups)
+		std::optional<std::shared_ptr<const ButtonIconSet>> set;
+		std::optional<SaveRequest> save;
 		{
-			uint32 stride;
-			const MPTR address = GetVertexAddress(group.attributeBufferIndex, baseVertex, stride);
-			if (address == MPTR_NULL || stride == 0)
-				continue;
-			const uint8* vertexData = memory_getPointerFromPhysicalOffset(address);
-			line += fmt::format(" | buffer {} stride {} hash {:016x}", group.attributeBufferIndex, stride, ButtonIconSet::Hash(vertexData, vertexCount * stride));
-			for (sint32 i = 0; i < group.attribCount; i++)
-				line += fmt::format(" [{} at {} format {:02x}]", group.attrib[i].semanticId, group.attrib[i].offset, (uint32)group.attrib[i].format);
-			SaveRecord(indexHash, fmt::format("buffer{}", group.attributeBufferIndex), vertexData, vertexCount * stride);
+			std::scoped_lock lock(s_requestMutex);
+			set = std::exchange(s_requestedSet, std::nullopt);
+			save = std::exchange(s_requestedSave, std::nullopt);
+			s_hasRequest = false;
 		}
-		s_recordList->writeLine(line.c_str());
-	}
-
-	// asked in every draw with as many indices, so that the mesh is found again after the title has loaded it anew. Once it
-	// is written over, its hash is another and it isn't found
-	static bool FindBlocks(const ButtonIconSet::Mesh& mesh, MPTR indices, uint32 baseVertex, std::vector<Overwrite>& found)
-	{
-		for (const ButtonIconSet::Block& block : mesh.blocks)
+		const std::shared_ptr<const ButtonIconSet> before = s_set;
+		if (set)
 		{
-			uint32 stride;
-			const MPTR address = block.buffer == ButtonIconSet::INDEX_BLOCK ? indices : GetVertexAddress(block.buffer, baseVertex, stride);
-			if (address == MPTR_NULL)
-				return false;
-			const uint8* data = memory_getPointerFromPhysicalOffset(address);
-			if (ButtonIconSet::Hash(data, block.data.size()) != block.hash)
-				return false;
-			found.push_back({address, {data, data + block.data.size()}, block.data});
+			s_set = *set;
+			s_lastTexture = nullptr;
+			s_lastMatch = nullptr;
+			s_textureCount = 0;
+			s_showing = s_set != nullptr;
 		}
-		return true;
-	}
+		if (save)
+			s_save = std::move(*save);
 
-	void HandleDraw(uint32 indexCount, MPTR indices, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, uint32 baseVertex)
-	{
-		if (indexType != Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE::U16_BE)
-			return;
-		if (s_recordList)
-			RecordMesh(indexCount, indices, baseVertex);
-		if (!s_set)
-			return;
-		for (const ButtonIconSet::Mesh& mesh : s_set->meshes)
-		{
-			if (mesh.indexCount != indexCount)
-				continue;
-			std::vector<Overwrite> found;
-			if (!FindBlocks(mesh, indices, baseVertex, found))
-				continue;
-			const bool isWaiting = std::ranges::any_of(s_waitingOverwrites, [&](const Overwrite& o) { return o.address == found.front().address; });
-			if (!isWaiting)
-			{
-				s_waitingOverwrites.insert(s_waitingOverwrites.end(), found.begin(), found.end());
-				s_meshCount++;
-			}
-			return;
-		}
-	}
-
-	static void WriteMemory(MPTR address, const std::vector<uint8>& data)
-	{
-		uint8* memory = memory_getPointerFromPhysicalOffset(address);
-		std::memcpy(memory, data.data(), data.size());
-		LatteBufferCache_invalidate(address, (uint32)data.size());
-		LatteIndices_invalidate(memory, (uint32)data.size());
-	}
-
-	static bool Holds(MPTR address, const std::vector<uint8>& data)
-	{
-		return std::memcmp(memory_getPointerFromPhysicalOffset(address), data.data(), data.size()) == 0;
-	}
-
-	static void ReloadTextures(const auto& wants)
-	{
+		// what the title has loaded already
 		for (LatteTexture* texture : LatteTexture::GetAllTextures())
 		{
-			if (!texture || !texture->isDataDefined || texture->isUpdatedOnGPU || texture->isDepth || texture->dim != Latte::E_DIM::DIM_2D)
+			if (!texture || !texture->isDataDefined || texture->isUpdatedOnGPU || texture->isDepth || texture->dim != Latte::E_DIM::DIM_2D || texture->physAddress == MPTR_NULL)
 				continue;
-			if (wants(texture->width, texture->height, (uint32)Latte::GetHWFormat(texture->format)))
+			if (save && !s_save.hashes.empty())
+				SaveIfWanted(texture, GetLevel(texture, 0));
+			const auto isIn = [&](const auto& icons) { return icons && icons->WantsTexture(texture->width, texture->height, (uint32)Latte::GetHWFormat(texture->format)); };
+			if (set && (isIn(before) || isIn(s_set)))
 				LatteTexture_ReloadData(texture);
 		}
 	}
 
-	static void HandleRequest()
-	{
-		std::optional<std::shared_ptr<const ButtonIconSet>> set;
-		std::optional<fs::path> recording;
-		{
-			std::scoped_lock lock(s_requestMutex);
-			set = std::exchange(s_requestedSet, std::nullopt);
-			recording = std::exchange(s_requestedRecording, std::nullopt);
-			s_hasRequest = false;
-		}
-		if (recording)
-		{
-			s_recorded.clear();
-			s_recordedTexture.reset();
-			s_recordFolder = *recording;
-			s_recordList.reset(s_recordFolder.empty() ? nullptr : FileStream::createFile2(s_recordFolder / "list.txt"));
-		}
-		if (set)
-		{
-			for (const Overwrite& overwrite : s_overwrites)
-			{
-				if (Holds(overwrite.address, overwrite.replacement))
-					WriteMemory(overwrite.address, overwrite.original);
-			}
-			s_overwrites.clear();
-			s_waitingOverwrites.clear();
-			const std::shared_ptr<const ButtonIconSet> before = std::exchange(s_set, *set);
-			s_lastTexture = nullptr;
-			s_lastMatch = nullptr;
-			s_textureCount = 0;
-			s_meshCount = 0;
-			s_showing = s_set != nullptr;
-			ReloadTextures([&](uint32 width, uint32 height, uint32 format) {
-				return (before && before->WantsTexture(width, height, format)) || (s_set && s_set->WantsTexture(width, height, format));
-			});
-		}
-		// what was loaded before the recording began belongs in its list too
-		if (recording && s_recordList)
-			ReloadTextures([](uint32, uint32, uint32) { return true; });
-		g_watchesDraws = s_recordList || (s_set && !s_set->meshes.empty());
-	}
-
 	void NotifyFrameEnd()
 	{
-		// written between frames, as the draws of one pass share their buffers
-		for (Overwrite& overwrite : s_waitingOverwrites)
-		{
-			if (!Holds(overwrite.address, overwrite.original))
-				continue;
-			WriteMemory(overwrite.address, overwrite.replacement);
-			s_overwrites.push_back(std::move(overwrite));
-		}
-		s_waitingOverwrites.clear();
 		if (s_hasRequest)
 			HandleRequest();
 	}
@@ -312,19 +182,13 @@ namespace ButtonIcons
 	{
 		std::scoped_lock lock(s_requestMutex);
 		s_requestedSet.reset();
-		s_requestedRecording.reset();
+		s_requestedSave.reset();
 		s_hasRequest = false;
 		s_set.reset();
+		s_save = {};
 		s_lastTexture = nullptr;
 		s_lastMatch = nullptr;
-		s_waitingOverwrites.clear();
-		s_overwrites.clear();
-		s_recordList.reset();
-		s_recorded.clear();
-		s_recordedTexture.reset();
-		g_watchesDraws = false;
 		s_showing = false;
 		s_textureCount = 0;
-		s_meshCount = 0;
 	}
 } // namespace ButtonIcons

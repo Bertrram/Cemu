@@ -1,37 +1,32 @@
 #pragma once
-#include "Cafe/HW/Latte/ISA/LatteReg.h"
 
 class LatteTexture;
 struct LatteTextureLoaderCtx;
 
-// Shows a launcher's button pictures and signs in place of the title's own, so that a prompt names the button or key the
-// player really has to press. They can change while the title runs. See ButtonIconSet.h for the file.
+// Shows a launcher's button pictures in place of the title's own, so that a prompt names the button or key the player
+// really has to press. They can change while the title runs, and last until it ends. See ButtonIconSet.h for the file.
 namespace ButtonIcons
 {
-	// these three can be called from any thread and take effect as the current frame ends
+	// these can be called from any thread and take effect as the current frame ends
 	bool Show(const fs::path& file); // false when the file can't be read or isn't a set of button icons
 	void ShowOwn();
-	void Record(const fs::path& folder); // for finding a title's prompts: saves every texture and small mesh it draws from now on, with a list. An empty path ends it
+
+	// Saves the title's own textures with these hashes (ButtonIconSet::Hash of the first level), for the launcher to paint
+	// its buttons in: each once, as soon as the title has loaded it. Replaces what an earlier call still waits for.
+	// The file is <hash>.tex, all numbers u32 and little-endian:
+	//   "OTEX", version (1), width, height, hardware format, hardware tiling, swizzle, number of mips with the first level,
+	//   image size, mip size, then the image and the mips as they lie in the title's memory
+	void Save(const fs::path& folder, std::unordered_set<uint64> hashes);
 
 	struct Status
 	{
 		bool showing;
-		uint32 textures; // how many textures and meshes were replaced since the set was shown
-		uint32 meshes;
+		uint32 textures; // how many textures were replaced since the set was shown
 	};
 	Status GetStatus();
 
 	// the rest belongs to the Latte thread
 	void ReplaceInput(const LatteTexture* texture, LatteTextureLoaderCtx& loader, uint32 sliceIndex, uint32 mipIndex);
-
-	inline std::atomic_bool g_watchesDraws{false};
-	void HandleDraw(uint32 indexCount, MPTR indices, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, uint32 baseVertex);
-	inline void NotifyDraw(uint32 indexCount, MPTR indices, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, uint32 baseVertex)
-	{
-		if (g_watchesDraws.load(std::memory_order_relaxed)) [[unlikely]]
-			HandleDraw(indexCount, indices, indexType, baseVertex);
-	}
-
 	void NotifyFrameEnd();
 	void Shutdown();
 } // namespace ButtonIcons

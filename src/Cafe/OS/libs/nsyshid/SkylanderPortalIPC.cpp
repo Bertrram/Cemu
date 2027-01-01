@@ -218,38 +218,60 @@ namespace nsyshid::SkylanderPortalIPC
 		return "ok\n";
 	}
 
-	// "icons <file>" shows the button pictures and signs in the file instead of the title's own, "icons own" the title's.
-	// "icons" alone answers how many were found since. "icons record <folder>" and "icons record off" are for finding a
-	// title's prompts
+	// "save <folder> <hash>[,<hash>...]", with each hash as the 16 hexadecimal digits of the file's name
+	static std::string HandleIconsSave(std::string_view argument)
+	{
+		// the folder can have spaces in its name and the hashes can't
+		const size_t lastSpace = argument.rfind(' ');
+		if (lastSpace == std::string_view::npos)
+			return "error missing hash\n";
+		const std::string_view folder = argument.substr(0, lastSpace);
+		if (!IsAbsoluteLocalPath(folder))
+			return "error path must be absolute\n";
+
+		std::unordered_set<uint64> hashes;
+		for (std::string_view rest = argument.substr(lastSpace); !rest.empty();)
+		{
+			rest.remove_prefix(1); // the space or the comma
+			const std::string_view text = rest.substr(0, rest.find(','));
+			uint64 hash = 0;
+			const auto result = std::from_chars(text.data(), text.data() + text.size(), hash, 16);
+			if (text.size() != 16 || result.ec != std::errc() || result.ptr != text.data() + text.size())
+				return "error invalid hash\n";
+			hashes.insert(hash);
+			rest.remove_prefix(text.size());
+		}
+
+		const fs::path folderPath = _utf8ToPath(folder);
+		std::error_code ec;
+		if (!fs::is_directory(folderPath, ec))
+			return "error not a folder\n";
+		ButtonIcons::Save(folderPath, std::move(hashes));
+		return "ok\n";
+	}
+
+	// "icons <file>" shows the button pictures in the file instead of the title's own, "icons own" the title's, and "icons"
+	// alone answers how many were replaced since. They stay after the connection is closed and until the title ends.
+	// "icons save" saves the title's own pictures that a launcher makes such a file from
 	static std::string HandleIcons(std::string_view argument)
 	{
-		constexpr std::string_view RECORD_PREFIX = "record ";
+		constexpr std::string_view SAVE_PREFIX = "save ";
 		if (argument.empty())
 		{
 			const ButtonIcons::Status status = ButtonIcons::GetStatus();
-			return fmt::format("ok {} textures {} meshes {}\n", status.showing ? "shown" : "own", status.textures, status.meshes);
+			return fmt::format("ok {} textures {}\n", status.showing ? "shown" : "own", status.textures);
 		}
 		if (argument == "own")
+		{
 			ButtonIcons::ShowOwn();
-		else if (argument == "record off")
-			ButtonIcons::Record({});
-		else if (argument.starts_with(RECORD_PREFIX))
-		{
-			const std::string_view folder = argument.substr(RECORD_PREFIX.size());
-			if (!IsAbsoluteLocalPath(folder))
-				return "error path must be absolute\n";
-			std::error_code ec;
-			if (!fs::is_directory(_utf8ToPath(folder), ec))
-				return "error not a folder\n";
-			ButtonIcons::Record(_utf8ToPath(folder));
+			return "ok\n";
 		}
-		else
-		{
-			if (!IsAbsoluteLocalPath(argument))
-				return "error path must be absolute\n";
-			if (!ButtonIcons::Show(_utf8ToPath(argument)))
-				return "error not a set of button icons\n";
-		}
+		if (argument.starts_with(SAVE_PREFIX))
+			return HandleIconsSave(argument.substr(SAVE_PREFIX.size()));
+		if (!IsAbsoluteLocalPath(argument))
+			return "error path must be absolute\n";
+		if (!ButtonIcons::Show(_utf8ToPath(argument)))
+			return "error not a set of button icons\n";
 		return "ok\n";
 	}
 
