@@ -53,6 +53,9 @@ echo "Cemu Version Cemu-${GITVERSION}"
 
 rm AppDir/usr/lib/libwayland-client.so.0
 echo -e "export LC_ALL=C\nexport FONTCONFIG_PATH=/etc/fonts" >> AppDir/apprun-hooks/linuxdeploy-plugin-gtk.sh
+# Unquoted, this ends AppRun when the AppImage is unpacked in a folder with a space in its path
+sed -i 's#\$(\$APPDIR/checkrt/checkrt)#$("$APPDIR/checkrt/checkrt")#' AppDir/apprun-hooks/linuxdeploy-plugin-checkrt.sh
+grep -q '"$APPDIR/checkrt/checkrt")' AppDir/apprun-hooks/linuxdeploy-plugin-checkrt.sh || exit 1
 # Cemu needs libOpenGL.so.0, which not every desktop has (Ubuntu's own hasn't), as most programs use libGL.so.1.
 # The PC's own is used where there is one, since it belongs with its graphics driver
 mkdir -p AppDir/usr/lib/fallback
