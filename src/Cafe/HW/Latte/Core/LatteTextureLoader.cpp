@@ -1,4 +1,5 @@
 #include "Cafe/HW/Latte/Core/LatteTextureLoader.h"
+#include "Cafe/HW/Latte/Core/ButtonIcons.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
 #include "config/ActiveSettings.h"
@@ -596,6 +597,7 @@ void LatteTextureLoader_UpdateTextureSliceData(LatteTexture* tex, uint32 sliceIn
 
 	Latte::E_GX2SURFFMT format = tex->format;
 	LatteTextureLoader_begin(&textureLoader, sliceIndex, mipIndex, physImagePtr, physMipPtr, format, dim, width, height, depth, mipLevels, pitch, tileMode, swizzle);
+	ButtonIcons::ReplaceInput(tex, textureLoader, sliceIndex, mipIndex);
 
 	// enable texture dumping
 	textureLoader.dump = ActiveSettings::DumpTexturesEnabled();

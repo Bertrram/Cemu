@@ -7,6 +7,7 @@
 #include "Infinity.h"
 #include "Skylander.h"
 
+#include "Cafe/HW/Latte/Core/ButtonIcons.h"
 #include "config/CemuConfig.h"
 #include "Common/FileStream.h"
 #include "Common/socket.h"
@@ -25,7 +26,7 @@
 
 // The protocol is the one RPCS3's Skylanders portal server speaks (rpcs3/Emu/Io/SkylanderPortalIPC.cpp,
 // added in RPCS3 commit dfc486f), so that a launcher drives both emulators the same way:
-// one line per connection, one reply, then the connection is closed. "hello", "create", "hush" and "controller" are
+// one line per connection, one reply, then the connection is closed. "hello", "create", "hush", "icons" and "controller" are
 // Cemu's own, and so are the Infinity Base's commands and the Dimensions Toypad's, which all start with "infinity" or "toypad"
 // so that none can be taken for the portal's.
 
@@ -214,6 +215,41 @@ namespace nsyshid::SkylanderPortalIPC
 		}
 		else
 			return "error invalid argument\n";
+		return "ok\n";
+	}
+
+	// "icons <file>" shows the button pictures and signs in the file instead of the title's own, "icons own" the title's.
+	// "icons" alone answers how many were found since. "icons record <folder>" and "icons record off" are for finding a
+	// title's prompts
+	static std::string HandleIcons(std::string_view argument)
+	{
+		constexpr std::string_view RECORD_PREFIX = "record ";
+		if (argument.empty())
+		{
+			const ButtonIcons::Status status = ButtonIcons::GetStatus();
+			return fmt::format("ok {} textures {} meshes {}\n", status.showing ? "shown" : "own", status.textures, status.meshes);
+		}
+		if (argument == "own")
+			ButtonIcons::ShowOwn();
+		else if (argument == "record off")
+			ButtonIcons::Record({});
+		else if (argument.starts_with(RECORD_PREFIX))
+		{
+			const std::string_view folder = argument.substr(RECORD_PREFIX.size());
+			if (!IsAbsoluteLocalPath(folder))
+				return "error path must be absolute\n";
+			std::error_code ec;
+			if (!fs::is_directory(_utf8ToPath(folder), ec))
+				return "error not a folder\n";
+			ButtonIcons::Record(_utf8ToPath(folder));
+		}
+		else
+		{
+			if (!IsAbsoluteLocalPath(argument))
+				return "error path must be absolute\n";
+			if (!ButtonIcons::Show(_utf8ToPath(argument)))
+				return "error not a set of button icons\n";
+		}
 		return "ok\n";
 	}
 
@@ -776,6 +812,9 @@ namespace nsyshid::SkylanderPortalIPC
 				return "error missing argument\n";
 			return HandleHush(arguments);
 		}
+
+		if (command == "icons")
+			return HandleIcons(arguments);
 
 		if (command == "controller")
 			return HandleController(arguments);

@@ -1,5 +1,6 @@
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
 
+#include "Cafe/HW/Latte/Core/ButtonIcons.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteDraw.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
@@ -718,6 +719,7 @@ void LatteRenderTarget_itHLESwapScanBuffer()
 	performanceMonitor.gpuTime_frameTime.beginMeasuring();
 
 	LatteTC_CleanupUnusedTextures();
+	ButtonIcons::NotifyFrameEnd();
 	LatteSHRC_CleanupShaderStateCache();
 #ifdef ENABLE_OPENGL
 	LatteDraw_cleanupAfterFrame();

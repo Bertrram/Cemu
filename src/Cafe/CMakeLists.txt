@@ -96,6 +96,9 @@ add_library(CemuCafe
   HW/Latte/Common/RegisterSerializer.h
   HW/Latte/Common/ShaderSerializer.cpp
   HW/Latte/Common/ShaderSerializer.h
+  HW/Latte/Core/ButtonIcons.cpp
+  HW/Latte/Core/ButtonIcons.h
+  HW/Latte/Core/ButtonIconSet.h
   HW/Latte/Core/FetchShader.cpp
   HW/Latte/Core/FetchShader.h
   HW/Latte/Core/LatteAsyncCommands.cpp
