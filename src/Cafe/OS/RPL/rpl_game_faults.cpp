@@ -1,5 +1,6 @@
 #include "Cafe/OS/RPL/rpl_game_faults.h"
 #include "Cafe/OS/RPL/rpl_structs.h"
+#include "Cafe/HW/Espresso/PPCState.h"
 
 // Havok's animation sampler keeps a small table of functions in a static that is filled the first
 // time it is needed. The compiled code marks the table as filled before it copies it from its template:
@@ -89,6 +90,53 @@ namespace
 		}
 		return -1;
 	}
+
+	// The clock of Skylanders SuperChargers counts in 1/8192 of a second. Each frame it cuts that
+	// frame's time, scaled by the game's speed, down to a whole number and drops the rest. In slow
+	// motion at a high frame rate there is little but rest: at 244 frames a second and a speed below
+	// 0.03 the clock stands still, and whatever waits for it waits too. Here the rest is kept for
+	// the next frame. At full speed there is none, so nothing changes.
+	constexpr uint32 CLOCK_CODE[] = {
+		0xED4B02B2, // fmuls f10, f11, f10    ticks of this frame
+		0xD001000C, // stfs f0, 0xC(r1)
+		0x8121000C, // lwz r9, 0xC(r1)
+		0x819F001C, // lwz r12, 0x1C(r31)     the clock
+		0x5529007E, // clrlwi r9, r9, 1
+		0xFD80501E, // fctiwz f12, f10        <- replaced
+	};
+
+	double s_clockRest = 0.0;
+
+	void hleExport_keepClockRest(PPCInterpreter_t* hCPU)
+	{
+		const double ticks = hCPU->fpr[10].fpr + s_clockRest;
+		const sint32 whole = (ticks > -1.0e9 && ticks < 1.0e9) ? (sint32)ticks : 0;
+		s_clockRest = (ticks > -1.0e9 && ticks < 1.0e9) ? ticks - whole : 0.0;
+		hCPU->fpr[12].guint = 0xFFF8000000000000ULL | (uint32)whole;
+		hCPU->instructionPointer = hCPU->spr.LR;
+	}
+
+	uint32 MendClock(uint32be* code, size_t count)
+	{
+		constexpr size_t LENGTH = std::size(CLOCK_CODE);
+		std::vector<size_t> places;
+		for (size_t i = 0; i + LENGTH <= count; i++)
+		{
+			size_t same = 0;
+			while (same < LENGTH && (uint32)code[i + same] == CLOCK_CODE[same])
+				same++;
+			if (same == LENGTH)
+				places.emplace_back(i + LENGTH - 1);
+		}
+		// one for a frame under a millisecond and one for all others, in the same function
+		if (places.size() != 2 || places[1] - places[0] > 64)
+			return 0;
+		s_clockRest = 0.0;
+		const uint32 callable = PPCInterpreter_makeCallableExportDepr(hleExport_keepClockRest);
+		for (size_t place : places)
+			code[place] = (18u << 26) | callable | 3; // bla
+		return places.size();
+	}
 }
 
 void RPLLoader_MendGameFaults(RPLModule* rpl)
@@ -114,4 +162,6 @@ void RPLLoader_MendGameFaults(RPLModule* rpl)
 	}
 	if (mended != 0)
 		cemuLog_log(LogType::Force, "Mended {} places in '{}' where a thread could read a table before it was filled", mended, rpl->moduleName);
+	if (MendClock(code, count) != 0)
+		cemuLog_log(LogType::Force, "Mended the clock in '{}' that lost time in slow motion", rpl->moduleName);
 }
