@@ -25,7 +25,7 @@
 
 // The protocol is the one RPCS3's Skylanders portal server speaks (rpcs3/Emu/Io/SkylanderPortalIPC.cpp,
 // added in RPCS3 commit dfc486f), so that a launcher drives both emulators the same way:
-// one line per connection, one reply, then the connection is closed. "hello", "create", "hush" and "controller" are
+// one line per connection, one reply, then the connection is closed. "hello", "list", "create", "hush" and "controller" are
 // Cemu's own, and so are the Infinity Base's commands and the Dimensions Toypad's, which all start with "infinity" or "toypad"
 // so that none can be taken for the portal's.
 
@@ -117,6 +117,16 @@ namespace nsyshid::SkylanderPortalIPC
 			else
 				reply += fmt::format("slot{} empty\n", slot);
 		}
+		reply += "ok\n";
+		return reply;
+	}
+
+	// The figures Cemu knows, as its figure maker lists them
+	static std::string HandleList()
+	{
+		std::string reply;
+		for (const auto& [figure, name] : SkylanderUSB::GetListSkylanders())
+			reply += fmt::format("figure {} {} {}\n", figure.first, figure.second, name);
 		reply += "ok\n";
 		return reply;
 	}
@@ -721,12 +731,15 @@ namespace nsyshid::SkylanderPortalIPC
 			return "ok cemu-portal 1\n";
 
 		// the server also runs for a title with only the Infinity Base or the Dimensions Toypad, which can't see the portal
-		const bool forThePortal = command == "status" || command == "clear" || command == "remove" || command == "load" || command == "create";
+		const bool forThePortal = command == "status" || command == "list" || command == "clear" || command == "remove" || command == "load" || command == "create";
 		if (forThePortal && !s_portalEmulated)
 			return "error portal not emulated\n";
 
 		if (command == "status")
 			return HandleStatus();
+
+		if (command == "list")
+			return HandleList();
 
 		if (command == "clear")
 			return HandleClear();
