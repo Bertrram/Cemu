@@ -1119,6 +1119,10 @@ namespace nsyshid
 
 		skyFile->SetPosition(0);
 		const sint32 written = skyFile->writeData(data.data(), data.size());
+		// Kept in memory otherwise, and lost if Cemu ends with the figure on
+#if !BOOST_OS_WINDOWS
+		skyFile->Flush();
+#endif
 		const bool failed = written != (sint32)data.size();
 		if (failed && !saveFailed)
 		{

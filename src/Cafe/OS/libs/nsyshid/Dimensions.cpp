@@ -1236,6 +1236,9 @@ namespace nsyshid
 
 		dimFile->SetPosition(0);
 		dimFile->writeData(data.data(), data.size());
+#if !BOOST_OS_WINDOWS
+		dimFile->Flush();
+#endif
 	}
 
 	std::map<const uint32, const char*> DimensionsUSB::GetListMinifigs()
