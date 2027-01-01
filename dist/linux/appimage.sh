@@ -53,6 +53,15 @@ echo "Cemu Version Cemu-${GITVERSION}"
 
 rm AppDir/usr/lib/libwayland-client.so.0
 echo -e "export LC_ALL=C\nexport FONTCONFIG_PATH=/etc/fonts" >> AppDir/apprun-hooks/linuxdeploy-plugin-gtk.sh
+# Cemu needs libOpenGL.so.0, which not every desktop has (Ubuntu's own hasn't), as most programs use libGL.so.1.
+# The PC's own is used where there is one, since it belongs with its graphics driver
+mkdir -p AppDir/usr/lib/fallback
+cp /usr/lib/"${CPU_ARCH}"-linux-gnu/libOpenGL.so.0 AppDir/usr/lib/fallback/
+cat >> AppDir/apprun-hooks/linuxdeploy-plugin-gtk.sh <<'HOOK'
+if ! PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2> /dev/null | grep -q 'libOpenGL\.so\.0 '; then
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$APPDIR/usr/lib/fallback"
+fi
+HOOK
 VERSION="${GITVERSION}" ./mkappimage.AppImage --appimage-extract-and-run "${GITHUB_WORKSPACE}"/AppDir
 
 mkdir -p "${GITHUB_WORKSPACE}"/artifacts/
