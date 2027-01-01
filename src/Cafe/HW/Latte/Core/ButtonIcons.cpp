@@ -14,6 +14,7 @@ namespace ButtonIcons
 {
 	constexpr uint32 MAX_RECORDED_INDICES = 6000;
 	constexpr uint32 MAX_RECORDED_VERTICES = 4096;
+	constexpr uint32 MAX_RECORDED_LEVEL = 4 * 1024 * 1024;
 	constexpr size_t MAX_RECORDS = 20000;
 	constexpr size_t MAX_SET_SIZE = 64 * 1024 * 1024;
 
@@ -48,6 +49,7 @@ namespace ButtonIcons
 	static fs::path s_recordFolder;
 	static std::unique_ptr<FileStream> s_recordList;
 	static std::unordered_set<uint64> s_recorded;
+	static std::optional<uint64> s_recordedTexture; // the texture whose further levels are still to come
 
 	bool Show(const fs::path& file)
 	{
@@ -90,6 +92,12 @@ namespace ButtonIcons
 		return s_recorded.size() < MAX_RECORDS && s_recorded.insert(hash).second;
 	}
 
+	static void SaveRecord(uint64 hash, std::string_view name, const uint8* data, uint32 size)
+	{
+		if (std::unique_ptr<FileStream> file(FileStream::createFile2(s_recordFolder / fmt::format("{:016x}-{}.bin", hash, name))); file)
+			file->writeData(data, size);
+	}
+
 	static void RecordTexture(const LatteTexture* texture, const LatteTextureLoaderCtx& loader)
 	{
 		const uint32 format = (uint32)Latte::GetHWFormat(texture->format);
@@ -99,6 +107,10 @@ namespace ButtonIcons
 			return;
 		s_recordList->writeLine(fmt::format("texture {}x{} format {:02x} mips {} tiling {} swizzle {:03x} size {} hash {:016x}",
 											texture->width, texture->height, format, texture->mipLevels, (uint32)texture->tileMode, texture->swizzle & 0x700, size, hash).c_str());
+		if (size > MAX_RECORDED_LEVEL)
+			return;
+		SaveRecord(hash, "level0", loader.inputData, size);
+		s_recordedTexture = hash;
 	}
 
 	void ReplaceInput(const LatteTexture* texture, LatteTextureLoaderCtx& loader, uint32 sliceIndex, uint32 mipIndex)
@@ -109,6 +121,7 @@ namespace ButtonIcons
 		{
 			s_lastTexture = texture;
 			s_lastMatch = nullptr;
+			s_recordedTexture.reset();
 			if (texture->dim != Latte::E_DIM::DIM_2D || sliceIndex != 0 || texture->isDepth || loader.physAddress == MPTR_NULL)
 				return;
 			if (s_recordList)
@@ -123,7 +136,11 @@ namespace ButtonIcons
 			}
 			return;
 		}
-		if (!s_lastMatch || s_lastTexture != texture)
+		if (s_lastTexture != texture)
+			return;
+		if (s_recordList && s_recordedTexture)
+			SaveRecord(*s_recordedTexture, fmt::format("level{}", mipIndex), loader.inputData, loader.maxOffsetOutdated);
+		if (!s_lastMatch)
 			return;
 		if ((size_t)loader.levelOffset + loader.maxOffsetOutdated <= s_lastMatch->mips.size())
 			loader.inputData = const_cast<uint8*>(s_lastMatch->mips.data()) + loader.levelOffset;
@@ -151,11 +168,7 @@ namespace ButtonIcons
 		if (!IsNewRecord(indexHash))
 			return;
 		std::string line = fmt::format("mesh indices {} vertices {} hash {:016x}", indexCount, vertexCount, indexHash);
-		const auto save = [&](std::string_view name, const uint8* data, uint32 size) {
-			if (std::unique_ptr<FileStream> file(FileStream::createFile2(s_recordFolder / fmt::format("{:016x}-{}.bin", indexHash, name))); file)
-				file->writeData(data, size);
-		};
-		save("indices", indexData, indexCount * 2);
+		SaveRecord(indexHash, "indices", indexData, indexCount * 2);
 		for (const auto& group : fetchShader->bufferGroups)
 		{
 			uint32 stride;
@@ -166,7 +179,7 @@ namespace ButtonIcons
 			line += fmt::format(" | buffer {} stride {} hash {:016x}", group.attributeBufferIndex, stride, ButtonIconSet::Hash(vertexData, vertexCount * stride));
 			for (sint32 i = 0; i < group.attribCount; i++)
 				line += fmt::format(" [{} at {} format {:02x}]", group.attrib[i].semanticId, group.attrib[i].offset, (uint32)group.attrib[i].format);
-			save(fmt::format("buffer{}", group.attributeBufferIndex), vertexData, vertexCount * stride);
+			SaveRecord(indexHash, fmt::format("buffer{}", group.attributeBufferIndex), vertexData, vertexCount * stride);
 		}
 		s_recordList->writeLine(line.c_str());
 	}
@@ -251,6 +264,7 @@ namespace ButtonIcons
 		if (recording)
 		{
 			s_recorded.clear();
+			s_recordedTexture.reset();
 			s_recordFolder = *recording;
 			s_recordList.reset(s_recordFolder.empty() ? nullptr : FileStream::createFile2(s_recordFolder / "list.txt"));
 		}
@@ -307,6 +321,7 @@ namespace ButtonIcons
 		s_overwrites.clear();
 		s_recordList.reset();
 		s_recorded.clear();
+		s_recordedTexture.reset();
 		g_watchesDraws = false;
 		s_showing = false;
 		s_textureCount = 0;

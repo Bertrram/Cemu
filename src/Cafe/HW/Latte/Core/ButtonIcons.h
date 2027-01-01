@@ -11,7 +11,7 @@ namespace ButtonIcons
 	// these three can be called from any thread and take effect as the current frame ends
 	bool Show(const fs::path& file); // false when the file can't be read or isn't a set of button icons
 	void ShowOwn();
-	void Record(const fs::path& folder); // for finding a title's prompts: lists every texture and small mesh it draws from now on. An empty path ends it
+	void Record(const fs::path& folder); // for finding a title's prompts: saves every texture and small mesh it draws from now on, with a list. An empty path ends it
 
 	struct Status
 	{
