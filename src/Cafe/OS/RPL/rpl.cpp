@@ -5,6 +5,7 @@
 #include "Cafe/OS/RPL/rpl.h"
 #include "Cafe/OS/RPL/rpl_structs.h"
 #include "Cafe/OS/RPL/rpl_symbol_storage.h"
+#include "Cafe/OS/RPL/rpl_game_faults.h"
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
 #include "Cafe/HW/Espresso/Debugger/Debugger.h"
 #include "Cafe/GraphicPack/GraphicPack2.h"
@@ -1884,6 +1885,7 @@ void RPLLoader_Link()
 		RPLLoader_LinkSingleModule(module, true);
 		RPLLoader_LoadDebugSymbols(module);
 		module->isLinked = true; // mark as linked
+		RPLLoader_MendGameFaults(module);
 		GraphicPack2::NotifyModuleLoaded(module);
 		g_debuggerDispatcher.NotifyModuleLoaded(module);
 	}

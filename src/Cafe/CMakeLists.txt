@@ -477,6 +477,8 @@ add_library(CemuCafe
   OS/RPL/rpl.cpp
   OS/RPL/rpl_debug_symbols.cpp
   OS/RPL/rpl_debug_symbols.h
+  OS/RPL/rpl_game_faults.cpp
+  OS/RPL/rpl_game_faults.h
   OS/RPL/rpl.h
   OS/RPL/rpl_structs.h
   OS/RPL/rpl_symbol_storage.cpp
