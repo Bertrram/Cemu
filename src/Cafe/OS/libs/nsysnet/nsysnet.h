@@ -1,6 +1,7 @@
 #pragma once
 #include <set>
 #include <vector>
+#include "Cafe/OS/RPL/COSModule.h"
 
 #if BOOST_OS_WINDOWS
 #include <WinSock2.h>
@@ -12,8 +13,7 @@
 
 typedef signed int WUSOCKET;
 
-void nsysnet_load();
-WUSOCKET nsysnet_createVirtualSocketFromExistingSocket(SOCKET existingSocket);
+WUSOCKET nsysnet_createVirtualSocketFromExistingSocket(SOCKET existingSocket, bool isExternal = false);
 void nsysnet_notifyCloseSharedSocket(SOCKET existingSocket);
 
 struct wu_fd_set
@@ -31,6 +31,7 @@ namespace nsysnet
 
 #define NSSL_OK (0)
 #define NSSL_INVALID_CTX (0xFFD7FFFF)
+#define NSSL_INVALID_SIZE (-0x280017)
 
 	struct NSSLInternalState_t
 	{
@@ -42,7 +43,10 @@ namespace nsysnet
 	};
 
 	NSSLInternalState_t* GetNSSLContext(sint32 index);
+	extern std::mutex s_nsslContextMutex;
 
 	void wuResetFD(struct wu_fd_set* fdset);
 	void wuSetFD(struct wu_fd_set* fdset, sint32 fd);
+
+	COSModule* GetModule();
 }

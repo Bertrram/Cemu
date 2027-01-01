@@ -2,15 +2,14 @@
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "Cafe/OS/libs/coreinit/coreinit.h"
 #include "Cafe/OS/RPL/rpl.h"
-#include "Cafe/OS/libs/padscore/padscore.h"
 #include "Cafe/OS/libs/coreinit/coreinit_SysHeap.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
-#include "Cafe/OS/libs/vpad/vpad.h"
 #include "Cafe/OS/libs/coreinit/coreinit_GHS.h"
 #include "Cafe/OS/libs/coreinit/coreinit_DynLoad.h"
 #include "Cafe/OS/libs/coreinit/coreinit_MEM.h"
 #include "Cafe/OS/libs/coreinit/coreinit_FG.h"
 #include "Cafe/CafeSystem.h"
+#include "Cafe/GraphicPack/GraphicPack2.h"
 
 extern MPTR _entryPoint;
 extern RPLModule* applicationRPX;
@@ -158,7 +157,7 @@ struct PreinitUserHeapStruct
 	MEMPTR<coreinit::MEMHeapBase> heapTempMEM2;
 };
 
-SysAllocator<PreinitUserHeapStruct> g_preinitUserParam;
+CafeStaticVar<PreinitUserHeapStruct> g_preinitUserParam{coreinit::g_coreinitStaticData};
 
 void InitCafeHeaps()
 {
@@ -199,7 +198,8 @@ sint32 _coreinitTitleEntryPoint;
 
 void coreinit_start(PPCInterpreter_t* hCPU)
 {
-	_coreinitInfo = (coreinitInit_t*)memory_getPointerFromVirtualOffset(coreinit_allocFromSysArea(sizeof(coreinitInit_t), 32));
+	if (!_coreinitInfo)
+		_coreinitInfo = (coreinitInit_t*)memory_getPointerFromVirtualOffset(coreinit_allocFromSysArea(sizeof(coreinitInit_t), 32));
 	memset(_coreinitInfo, 0, sizeof(coreinitInit_t));
 
 	CafeInit();
@@ -207,9 +207,17 @@ void coreinit_start(PPCInterpreter_t* hCPU)
 	
 	RPLLoader_CallEntrypoints();
 
-	// init vpadbase (todo - simulate entrypoints for HLE modules)
-	padscore::start();
-	vpad::start();
+	// call entry-type callbacks in graphic packs
+	for (const auto gp : GraphicPack2::GetActiveGraphicPacks())
+	{
+	    for (const auto [callback, type] : gp->GetCallbacks())
+		{
+		    if (type == GPCallbackType::Entry)
+			{
+		        PPCCoreCallback(callback);
+			}
+		}
+	}
 
 	// continue at main executable entrypoint
 	hCPU->gpr[4] = memory_getVirtualOffsetFromPointer(_coreinitInfo->argv);

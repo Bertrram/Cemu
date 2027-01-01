@@ -12,21 +12,8 @@
 
 namespace GX2
 {
-
-	SysAllocator<coreinit::OSThreadQueue> g_vsyncThreadQueue;
-	SysAllocator<coreinit::OSThreadQueue> g_flipThreadQueue;
-
-	SysAllocator<coreinit::OSEvent> s_updateRetirementEvent;
-	std::atomic<uint64> s_lastRetirementTimestamp = 0;
-
-	// called from GPU code when a command buffer is retired
-	void __GX2NotifyNewRetirementTimestamp(uint64 tsRetire)
-	{
-		__OSLockScheduler();
-		s_lastRetirementTimestamp = tsRetire;
-		coreinit::OSSignalEventAllInternal(s_updateRetirementEvent.GetPtr());
-		__OSUnlockScheduler();
-	}
+	CafeStaticVar<coreinit::OSThreadQueue> g_vsyncThreadQueue{s_gx2StaticData};
+	CafeStaticVar<coreinit::OSThreadQueue> g_flipThreadQueue{s_gx2StaticData};
 
 	void GX2SetGPUFence(uint32be* fencePtr, uint32 mask, uint32 compareOp, uint32 compareValue)
 	{
@@ -50,7 +37,7 @@ namespace GX2
 
 	void GX2SubmitUserTimeStamp(uint64* timestampOut, uint64 value, GX2PipeEventType eventType, uint32 triggerInterrupt)
 	{
-		GX2ReserveCmdSpace(7);
+		GX2ReserveCmdSpace(11);
 
 		MPTR physTimestampAddr = memory_virtualToPhysical(memory_getVirtualOffsetFromPointer(timestampOut));
 		uint32 valHigh = (uint32)(value >> 32);
@@ -155,9 +142,9 @@ namespace GX2
 
 	// event callback thread
 	bool s_callbackThreadLaunched{};
-	SysAllocator<OSThread_t> s_eventCallbackThread;
-	SysAllocator<uint8, 0x2000> s_eventCallbackThreadStack;
-	SysAllocator<char, 64> s_eventCallbackThreadName;
+	CafeStaticVar<OSThread_t> s_eventCallbackThread{s_gx2StaticData};
+	CafeStaticVar<uint8, 0x2000> s_eventCallbackThreadStack{s_gx2StaticData};
+	CafeStaticVar<char, 64> s_eventCallbackThreadName{s_gx2StaticData};
 	// event callback queue
 	struct GX2EventQueueEntry
 	{
@@ -166,11 +153,13 @@ namespace GX2
 		GX2CallbackEventType eventType{(GX2CallbackEventType)-1};
 	};
 
-	SysAllocator<coreinit::OSSemaphore> s_eventCbQueueSemaphore;
+	CafeStaticVar<coreinit::OSSemaphore> s_eventCbQueueSemaphore{s_gx2StaticData};
 	ConcurrentQueue<GX2EventQueueEntry> s_eventCbQueue;
 
 	void __GX2NotifyEvent(GX2CallbackEventType eventType)
 	{
+		if (!g_vsyncThreadQueue.IsAllocated())
+			return;
 		if ((size_t)eventType >= GX2CallbackEventTypeCount)
 		{
 			cemu_assert_debug(false);
@@ -201,23 +190,13 @@ namespace GX2
 		while (coreinit::OSWaitSemaphore(s_eventCbQueueSemaphore))
 		{
 			GX2EventQueueEntry entry;
-			if (!s_eventCbQueue.peek2(entry))
+			if (!s_eventCbQueue.try_pop(entry))
 				continue;
 			if(!s_eventCallback[(size_t)entry.eventType].callbackFuncPtr)
 				continue;
 			PPCCoreCallback(s_eventCallback[(size_t)entry.eventType].callbackFuncPtr, (sint32)entry.eventType, s_eventCallback[(size_t)entry.eventType].userData);
 		}
 		osLib_returnFromFunction(hCPU, 0);
-	}
-
-	uint64 GX2GetLastSubmittedTimeStamp()
-	{
-		return LatteGPUState.lastSubmittedCommandBufferTimestamp.load();
-	}
-
-	uint64 GX2GetRetiredTimeStamp()
-	{
-		return s_lastRetirementTimestamp;
 	}
 
 	void GX2WaitForVsync()
@@ -236,20 +215,7 @@ namespace GX2
 		__OSUnlockScheduler();
 	}
 
-	bool GX2WaitTimeStamp(uint64 tsWait)
-	{
-		__OSLockScheduler();
-		while (tsWait > s_lastRetirementTimestamp)
-		{
-			// GPU hasn't caught up yet
-			coreinit::OSWaitEventInternal(s_updateRetirementEvent.GetPtr());
-		}
-		__OSUnlockScheduler();
-		// return true to indicate no timeout
-		return true;
-	}
-
-	void GX2DrawDone()
+	bool GX2DrawDone()
 	{
 		// optional force full sync (texture readback and occlusion queries)
 		bool forceFullSync = false;
@@ -263,13 +229,10 @@ namespace GX2
 			gx2WriteGather_submitU32AsBE(0x00000000); // unused
 		}
 		// flush pipeline
-		if (_GX2GetUnflushedBytes(coreinit::OSGetCoreId()) > 0)
-			_GX2SubmitToTCL();
+		GX2Command_Flush(0x100, true);
 
 		uint64 ts = GX2GetLastSubmittedTimeStamp();
-		GX2WaitTimeStamp(ts);
-
-		GX2::GX2WriteGather_checkAndInsertWrapAroundMark();
+		return GX2WaitTimeStamp(ts);
 	}
 
 	void GX2Init_event()
@@ -294,25 +257,20 @@ namespace GX2
 		cafeExportRegister("gx2", GX2SetEventCallback, LogType::GX2);
 		cafeExportRegister("gx2", GX2GetEventCallback, LogType::GX2);
 
-		cafeExportRegister("gx2", GX2GetLastSubmittedTimeStamp, LogType::GX2);
-		cafeExportRegister("gx2", GX2GetRetiredTimeStamp, LogType::GX2);
-
 		cafeExportRegister("gx2", GX2WaitForVsync, LogType::GX2);
 		cafeExportRegister("gx2", GX2WaitForFlip, LogType::GX2);
-		cafeExportRegister("gx2", GX2WaitTimeStamp, LogType::GX2);
 		cafeExportRegister("gx2", GX2DrawDone, LogType::GX2);
 
 		coreinit::OSInitThreadQueue(g_vsyncThreadQueue.GetPtr());
 		coreinit::OSInitThreadQueue(g_flipThreadQueue.GetPtr());
 
-		coreinit::OSInitEvent(s_updateRetirementEvent, coreinit::OSEvent::EVENT_STATE::STATE_NOT_SIGNALED, coreinit::OSEvent::EVENT_MODE::MODE_AUTO);
 		coreinit::OSInitSemaphore(s_eventCbQueueSemaphore, 0);
 	}
 
     void GX2EventResetToDefaultState()
     {
+        s_eventCbQueue.clear();
         s_callbackThreadLaunched = false;
-        s_lastRetirementTimestamp = 0;
         for(auto& it : s_eventCallback)
         {
             it.callbackFuncPtr = nullptr;

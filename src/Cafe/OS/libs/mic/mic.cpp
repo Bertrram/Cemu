@@ -2,7 +2,7 @@
 #include "input/InputManager.h"
 #include "audio/IAudioInputAPI.h"
 #include "config/CemuConfig.h"
-#include "gui/wxgui.h"
+#include "WindowSystem.h"
 #include "Cafe/OS/libs/nsyshid/SkylanderPortalIPC.h"
 
 enum class MIC_RESULT
@@ -443,7 +443,7 @@ void mic_updateOnAXFrame()
 
 		auto controller = InputManager::instance().get_vpad_controller(drcIndex);
 		// the mic button is only updated by VPADRead, so one held as input was hushed would stay down
-		const bool inputIgnored = g_inputConfigWindowHasFocus || nsyshid::SkylanderPortalIPC::IsInputHushed();
+		const bool inputIgnored = WindowSystem::InputConfigWindowHasFocus() || nsyshid::SkylanderPortalIPC::IsInputHushed();
 		if( controller && controller->is_mic_active() && !inputIgnored )
 		{
 			for(sint32 i=0; i<micSampleCount; i++)
@@ -461,14 +461,36 @@ void mic_updateOnAXFrame()
 
 namespace mic
 {
-	void Initialize()
+	class : public COSModule
 	{
-		osLib_addFunction("mic", "MICInit", micExport_MICInit);
-		osLib_addFunction("mic", "MICOpen", micExport_MICOpen);
-		osLib_addFunction("mic", "MICClose", micExport_MICClose);
-		osLib_addFunction("mic", "MICGetStatus", micExport_MICGetStatus);
-		osLib_addFunction("mic", "MICGetState", micExport_MICGetState);
-		osLib_addFunction("mic", "MICSetState", micExport_MICSetState);
-		osLib_addFunction("mic", "MICSetDataConsumed", micExport_MICSetDataConsumed);
+		public:
+		std::string_view GetName() override
+		{
+			return "mic";
+		}
+
+		void RPLUnmapped() override
+		{
+			std::unique_lock lock(g_audioInputMutex);
+			mic_updateDevicePlayState(false);
+		}
+
+		void RPLMapped() override
+		{
+			MICStatus = {};
+			osLib_addFunction("mic", "MICInit", micExport_MICInit);
+			osLib_addFunction("mic", "MICOpen", micExport_MICOpen);
+			osLib_addFunction("mic", "MICClose", micExport_MICClose);
+			osLib_addFunction("mic", "MICGetStatus", micExport_MICGetStatus);
+			osLib_addFunction("mic", "MICGetState", micExport_MICGetState);
+			osLib_addFunction("mic", "MICSetState", micExport_MICSetState);
+			osLib_addFunction("mic", "MICSetDataConsumed", micExport_MICSetDataConsumed);
+		}
+	}s_COSmicModule;
+
+	COSModule* GetModule()
+	{
+		return &s_COSmicModule;
 	}
+
 };

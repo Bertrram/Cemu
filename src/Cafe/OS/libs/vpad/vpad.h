@@ -1,12 +1,7 @@
 #pragma once
 
 #include "Cafe/OS/libs/padscore/padscore.h"
-
-namespace vpad
-{
-	void load();
-	void start();
-}
+#include "Cafe/OS/RPL/COSModule.h"
 
 #define VPAD_MAX_CONTROLLERS (2)
 
@@ -84,3 +79,8 @@ typedef struct VPADStatus
 }VPADStatus_t;
 
 static_assert(sizeof(VPADStatus) == 0xAC);
+
+namespace vpad
+{
+	COSModule* GetModule();
+}

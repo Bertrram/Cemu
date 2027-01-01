@@ -1,6 +1,10 @@
 #include "nsyshid.h"
 
+#if BOOST_OS_BSD
+#include <libusb.h>
+#else
 #include <libusb-1.0/libusb.h>
+#endif
 #include "Backend.h"
 
 namespace nsyshid::backend::libusb
@@ -33,6 +37,14 @@ namespace nsyshid::backend::libusb
 		libusb_hotplug_callback_handle m_hotplugCallbackHandle;
 		std::thread m_hotplugThread;
 		std::atomic<bool> m_hotplugThreadStop;
+#if BOOST_OS_WINDOWS
+		std::thread m_waitThread;
+		std::atomic<bool> m_waitThreadStop{false};
+
+		void WaitForWhitelistedDevice();
+#endif
+
+		void StartLibusb();
 
 		// called by libusb
 		static int HotplugCallback(libusb_context* ctx, libusb_device* dev,

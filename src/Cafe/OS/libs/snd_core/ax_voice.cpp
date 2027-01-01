@@ -83,16 +83,16 @@ namespace snd_core
             __AXVoicesPerPriority[i].clear();
     }
 
-	SysAllocator<AXVPBInternal_t, AX_MAX_VOICES> _buffer__AXVPBInternalVoiceArray;
+	CafeStaticVar<AXVPBInternal_t, AX_MAX_VOICES> _buffer__AXVPBInternalVoiceArray{g_sndStaticData};
 	AXVPBInternal_t* __AXVPBInternalVoiceArray;
 
-	SysAllocator<AXVPBInternal_t, AX_MAX_VOICES> _buffer__AXVPBInternalVoiceShadowCopyArray;
+	CafeStaticVar<AXVPBInternal_t, AX_MAX_VOICES> _buffer__AXVPBInternalVoiceShadowCopyArray{g_sndStaticData};
 	AXVPBInternal_t* __AXVPBInternalVoiceShadowCopyArrayPtr; // this is the array used by audio mixing (it's synced at the beginning of every audio frame with __AXVPBInternalVoiceArray)
 
-	SysAllocator<AXVPBItd, AX_MAX_VOICES> _buffer__AXVPBItdArray;
+	CafeStaticVar<AXVPBItd, AX_MAX_VOICES> _buffer__AXVPBItdArray{g_sndStaticData};
 	AXVPBItd* __AXVPBItdArrayPtr;
 
-	SysAllocator<AXVPB, AX_MAX_VOICES> _buffer__AXVPBArray;
+	CafeStaticVar<AXVPB, AX_MAX_VOICES> _buffer__AXVPBArray{g_sndStaticData};
 	AXVPB* __AXVPBArrayPtr;
 
 	struct AXUSERPROTECTION
@@ -401,26 +401,22 @@ namespace snd_core
 		if (vpb != nullptr)
 		{
 			AXVoiceList_AddVoice(vpb, priority);
-			vpb->userParam = userParam;
-			vpb->callback = MPTR_NULL;
-			vpb->callbackEx = callbackEx;
-			AXVPB_SetVoiceDefault(vpb);
 		}
 		else
 		{
-			// no free voice available, drop voice with lower priority
-			AXVPB* droppedVoice = AXVPB_DropVoice(priority);
-			if (droppedVoice == nullptr)
+			// no free voice available, try to drop a voice with lower priority
+			vpb = AXVPB_DropVoice(priority);
+			if (!vpb)
 			{
 				// no voice available
 				__AXVoiceListSpinlock.unlock();
 				return nullptr;
 			}
-			vpb->userParam = userParam;
-			vpb->callback = MPTR_NULL;
-			vpb->callbackEx = callbackEx;
-			AXVPB_SetVoiceDefault(vpb);
 		}
+		vpb->userParam = userParam;
+		vpb->callback = MPTR_NULL;
+		vpb->callbackEx = callbackEx;
+		AXVPB_SetVoiceDefault(vpb);
 		__AXVoiceListSpinlock.unlock();
 		return vpb;
 	}
@@ -527,7 +523,7 @@ namespace snd_core
 			if (deviceIndex != 0 && deviceIndex != 1)
 				return -2;
 		}
-		else if (device == AX_DEV_TV)
+		else if (device == AX_DEV_RMT)
 		{
 			if (deviceIndex < 0 || deviceIndex >= 4)
 				return -2;
@@ -538,7 +534,7 @@ namespace snd_core
 	}
 
 
-	void __AXSetVoiceChannelMix(AXCHMIX_DEPR* mixOut, AXCHMIX_DEPR* mixIn, sint16* mixMask)
+	void __AXSetVoiceChannelMix(AXCHMIX2* mixOut, const AXCHMIX2* mixIn, sint16be* mixMask)
 	{
 		for (sint32 i = 0; i < AX_BUS_COUNT; i++)
 		{
@@ -553,7 +549,7 @@ namespace snd_core
 		}
 	}
 
-	sint32 AXSetVoiceDeviceMix(AXVPB* vpb, sint32 device, sint32 deviceIndex, AXCHMIX_DEPR* mix)
+	sint32 AXSetVoiceDeviceMix(AXVPB* vpb, sint32 device, sint32 deviceIndex, const AXCHMIX2* mix)
 	{
 		if (vpb == nullptr)
 			return -4;
@@ -565,31 +561,32 @@ namespace snd_core
 		AXVPBInternal_t* internal = __AXVPBInternalVoiceArray + (sint32)vpb->index;
 		sint32 channelCount;
 
-		uint16* deviceMixMask;
-		AXCHMIX_DEPR* voiceMix;
+		uint16be* deviceMixMask;
+		AXCHMIX2* voiceMix;
 		if (device == AX_DEV_TV)
 		{
 			channelCount = AX_TV_CHANNEL_COUNT;
-			voiceMix = internal->deviceMixTV + deviceIndex * 0x60 / 4;
+			voiceMix = internal->deviceMixTV + deviceIndex * (AX_BUS_COUNT * AX_TV_CHANNEL_COUNT);
 			deviceMixMask = internal->deviceMixMaskTV;
 		}
 		else if (device == AX_DEV_DRC)
 		{
 			channelCount = AX_DRC_CHANNEL_COUNT;
-			voiceMix = internal->deviceMixDRC + deviceIndex * 16;
-			deviceMixMask = internal->deviceMixMaskDRC;
+			voiceMix = internal->deviceMixDRC + deviceIndex * (AX_BUS_COUNT * AX_DRC_CHANNEL_COUNT);
+			deviceMixMask = internal->deviceMixMaskDRC + deviceIndex * AX_BUS_COUNT;
 		}
 		else if (device == AX_DEV_RMT)
 		{
-			assert_dbg();
 			channelCount = AX_RMT_CHANNEL_COUNT;
+			voiceMix = internal->deviceMixRMT + deviceIndex * (AX_BUS_COUNT * AX_RMT_CHANNEL_COUNT);
+			deviceMixMask = internal->deviceMixMaskRMT + deviceIndex * AX_BUS_COUNT;
 		}
-		sint16 updatedMixMask[AX_BUS_COUNT];
-		for (sint32 i = 0; i < AX_BUS_COUNT; i++)
+		else
 		{
-			updatedMixMask[i] = 0;
+			UNREACHABLE;
 		}
-		sint16 channelMixMask[AX_BUS_COUNT];
+		sint16be updatedMixMask[AX_BUS_COUNT] = {};
+		sint16be channelMixMask[AX_BUS_COUNT];
 		for (sint32 c = 0; c < channelCount; c++)
 		{
 			__AXSetVoiceChannelMix(voiceMix, mix, channelMixMask);
@@ -603,11 +600,49 @@ namespace snd_core
 		}
 		for (sint32 i = 0; i < AX_BUS_COUNT; i++)
 		{
-			deviceMixMask[i] = _swapEndianU16(updatedMixMask[i]);
+			deviceMixMask[i] = updatedMixMask[i];
 		}
 		vpb->sync = (uint32)vpb->sync | (AX_SYNCFLAG_DEVICEMIXMASK | AX_SYNCFLAG_DEVICEMIX);
 		AXVoiceProtection_Acquire(vpb);
 		return 0;
+	}
+
+	sint32 AXSetVoiceMix(AXVPB* vpb, const AXCHMIX2* mix)
+	{
+		std::array<std::array<AXCHMIX2, AX_BUS_COUNT>, 6> deviceMix {};
+		uint32 busCount;
+		uint32 channelCount;
+		if (AXGetDeviceModeInternal(AX_DEV_TV) == AX_MODE_STEREO)
+		{
+			busCount = 4;
+			channelCount = 2;
+		}
+		else
+		{
+			busCount = 3;
+			channelCount = 4;
+		}
+		for (auto busIndex = 0; busIndex < busCount; ++busIndex)
+		{
+			for (auto channel = 0; channel < channelCount; ++channel)
+			{
+				deviceMix[channel][busIndex] = mix[busIndex * channelCount + channel];
+			}
+		}
+		return AXSetVoiceDeviceMix(vpb, AX_DEV_TV, 0, &deviceMix[0][0]);
+	}
+
+	sint32 AXSetVoiceDRCMix(AXVPB* vpb, const AXCHMIX2* mix)
+	{
+		std::array<std::array<AXCHMIX2, 2>, AX_BUS_COUNT> deviceMix {};
+		deviceMix[0][0] = mix[0];
+		deviceMix[0][1] = mix[2];
+		if (IsSndCore2())
+		{
+			deviceMix[1][0] = mix[1];
+			deviceMix[1][1] = mix[3];
+		}
+		return AXSetVoiceDeviceMix(vpb, AX_DEV_DRC, 0, &deviceMix[0][0]);
 	}
 
 	void AXSetVoiceState(AXVPB* vpb, sint32 voiceState)
@@ -644,7 +679,7 @@ namespace snd_core
 	{
 		AXVPBInternal_t* internal = __AXVPBInternalVoiceArray + (sint32)(vpb->index);
 		for (sint32 i = 0; i < 16; i++)
-			internal->adpcmData.coef[i] = adpcm->a[i];
+			internal->adpcmData.coef[i] = adpcm->coef[i];
 		internal->adpcmData.gain = adpcm->gain;
 		internal->adpcmData.scale = adpcm->scale;
 		AXSetSyncFlag(vpb, AX_SYNCFLAG_ADPCMDATA);
@@ -1230,72 +1265,5 @@ namespace snd_core
 		}
 		vpbLoopTracker_prevCurrentOffset[voiceIndex] = currentOffset;
 		return vpbLoopTracker_loopCount[voiceIndex];
-	}
-
-	void Initialize()
-	{
-		// snd_core
-		cafeExportRegister("snd_core", AXSetVoiceDeviceMix, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXComputeLpfCoefs, LogType::SoundAPI);
-
-		cafeExportRegister("snd_core", AXSetVoiceState, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceType, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceAdpcmLoop, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceSrc, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceSrcType, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceSrcRatio, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceVe, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceAdpcm, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceLoop, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceLpf, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceLpfCoefs, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceBiquad, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceBiquadCoefs, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceOffsets, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceOffsetsEx, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceCurrentOffset, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceCurrentOffsetEx, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceLoopOffset, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceLoopOffsetEx, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceEndOffset, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceEndOffsetEx, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXSetVoiceSamplesAddr, LogType::SoundAPI);
-
-		cafeExportRegister("snd_core", AXIsVoiceRunning, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXGetVoiceLoopCount, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXGetVoiceOffsets, LogType::SoundAPI);
-		cafeExportRegister("snd_core", AXGetVoiceCurrentOffsetEx, LogType::SoundAPI);
-
-		// sndcore2
-		cafeExportRegister("sndcore2", AXSetVoiceDeviceMix, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXComputeLpfCoefs, LogType::SoundAPI);
-
-		cafeExportRegister("sndcore2", AXSetVoiceState, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceType, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceAdpcmLoop, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceSrc, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceSrcType, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceSrcRatio, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceVe, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceAdpcm, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceLoop, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceLpf, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceLpfCoefs, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceBiquad, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceBiquadCoefs, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceOffsets, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceOffsetsEx, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceCurrentOffset, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceCurrentOffsetEx, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceLoopOffset, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceLoopOffsetEx, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceEndOffset, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceEndOffsetEx, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXSetVoiceSamplesAddr, LogType::SoundAPI);
-
-		cafeExportRegister("sndcore2", AXIsVoiceRunning, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXGetVoiceLoopCount, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXGetVoiceOffsets, LogType::SoundAPI);
-		cafeExportRegister("sndcore2", AXGetVoiceCurrentOffsetEx, LogType::SoundAPI);
 	}
 }

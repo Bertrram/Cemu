@@ -1,7 +1,80 @@
 #include "BackendLibusb.h"
+#include "util/helpers/helpers.h"
+
+// for timeval
+#ifdef _WIN32
+#include <WinSock2.h>
+#include <cfgmgr32.h>
+#include "Whitelist.h"
+#else
+#include <sys/time.h>
+#endif
 
 namespace nsyshid::backend::libusb
 {
+#if BOOST_OS_WINDOWS
+	// Whether a device this backend would take is plugged in, by the ids Windows keeps of its devices, which asks nothing of
+	// the devices themselves. libusb asks every one of them as it starts and lists them, and a device that doesn't answer
+	// keeps the title from starting: with a gamepad (146b:0603) plugged in, Giants stopped there
+	static bool IsWhitelistedDevicePresent()
+	{
+		constexpr ULONG filter = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+		std::vector<wchar_t> ids;
+		CONFIGRET ret;
+		do
+		{
+			ULONG length = 0;
+			ret = CM_Get_Device_ID_List_SizeW(&length, L"USB", filter);
+			if (ret != CR_SUCCESS)
+				break;
+			ids.assign(length + 2, L'\0');
+			ret = CM_Get_Device_ID_ListW(L"USB", ids.data(), length, filter);
+		}
+		while (ret == CR_BUFFER_SMALL); // one was plugged in between the two calls
+		if (ret != CR_SUCCESS)
+		{
+			cemuLog_logOnce(LogType::Force, "nsyshid::BackendLibusb: Windows can't say which USB devices are plugged in: {}", ret);
+			return true;
+		}
+
+		const auto wanted = Whitelist::GetInstance().GetDevices();
+		// the ids follow each other, each ended by a zero, with an empty one last
+		for (const wchar_t* id = ids.data(); *id; id += wcslen(id) + 1)
+		{
+			for (const auto& [vendorId, productId] : wanted)
+			{
+				const std::wstring prefix = fmt::format(L"USB\\VID_{:04X}&PID_{:04X}", vendorId, productId);
+				if (_wcsnicmp(id, prefix.c_str(), prefix.size()) == 0)
+					return true;
+			}
+		}
+		return false;
+	}
+
+	// Starts libusb once a device for it is plugged in while the title runs
+	void BackendLibusb::WaitForWhitelistedDevice()
+	{
+		SetThreadName("nsyshid-wait");
+		// a device is on Windows' list a moment before it can be used
+		bool wasPresent = false;
+		while (!m_waitThreadStop)
+		{
+			// not before OnAttach is done, which would find libusb half started
+			const bool isPresent = IsBackendAttached() && IsWhitelistedDevicePresent();
+			if (isPresent && wasPresent)
+			{
+				StartLibusb();
+				if (m_ctx)
+					AttachVisibleDevices();
+				return;
+			}
+			wasPresent = isPresent;
+			for (int i = 0; i < 10 && !m_waitThreadStop; i++)
+				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
+	}
+#endif
+
 	BackendLibusb::BackendLibusb()
 		: m_ctx(nullptr),
 		  m_initReturnCode(0),
@@ -9,12 +82,25 @@ namespace nsyshid::backend::libusb
 		  m_hotplugCallbackHandle(0),
 		  m_hotplugThreadStop(false)
 	{
+#if BOOST_OS_WINDOWS
+		if (!IsWhitelistedDevicePresent())
+		{
+			cemuLog_log(LogType::Force, "nsyshid: no portal or base plugged in, so USB devices are not listed until one is");
+			m_waitThread = std::thread(&BackendLibusb::WaitForWhitelistedDevice, this);
+			return;
+		}
+#endif
+		StartLibusb();
+	}
+
+	void BackendLibusb::StartLibusb()
+	{
 		m_initReturnCode = libusb_init(&m_ctx);
 		if (m_initReturnCode < 0)
 		{
 			m_ctx = nullptr;
 			cemuLog_logDebug(LogType::Force, "nsyshid::BackendLibusb: failed to initialize libusb, return code: {}",
-						m_initReturnCode);
+							 m_initReturnCode);
 			return;
 		}
 
@@ -33,8 +119,8 @@ namespace nsyshid::backend::libusb
 			if (ret != LIBUSB_SUCCESS)
 			{
 				cemuLog_logDebug(LogType::Force,
-							"nsyshid::BackendLibusb: failed to register hotplug callback with return code {}",
-							ret);
+								 "nsyshid::BackendLibusb: failed to register hotplug callback with return code {}",
+								 ret);
 			}
 			else
 			{
@@ -51,8 +137,8 @@ namespace nsyshid::backend::libusb
 						if (ret != 0)
 						{
 							cemuLog_logDebug(LogType::Force,
-										"nsyshid::BackendLibusb: hotplug thread: error handling events: {}",
-										ret);
+											 "nsyshid::BackendLibusb: hotplug thread: error handling events: {}",
+											 ret);
 							std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 						}
 					}
@@ -72,6 +158,10 @@ namespace nsyshid::backend::libusb
 
 	void BackendLibusb::AttachVisibleDevices()
 	{
+		// still waiting for a device to start libusb for
+		if (!m_ctx)
+			return;
+
 		// add all currently connected devices
 		libusb_device** devices;
 		ssize_t deviceCount = libusb_get_device_list(m_ctx, &devices);
@@ -83,6 +173,9 @@ namespace nsyshid::backend::libusb
 		libusb_device* dev;
 		for (int i = 0; (dev = devices[i]) != nullptr; i++)
 		{
+			// the hotplug thread may have been first
+			if (FindLibusbDevice(dev))
+				continue;
 			auto device = CheckAndCreateDevice(dev);
 			if (device != nullptr)
 			{
@@ -137,8 +230,8 @@ namespace nsyshid::backend::libusb
 		case LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED:
 		{
 			cemuLog_logDebug(LogType::Force, "nsyshid::BackendLibusb::OnHotplug(): device arrived: {:04x}:{:04x}",
-						desc.idVendor,
-						desc.idProduct);
+							 desc.idVendor,
+							 desc.idProduct);
 			auto device = CheckAndCreateDevice(dev);
 			if (device != nullptr)
 			{
@@ -165,8 +258,8 @@ namespace nsyshid::backend::libusb
 		case LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT:
 		{
 			cemuLog_logDebug(LogType::Force, "nsyshid::BackendLibusb::OnHotplug(): device left: {:04x}:{:04x}",
-						desc.idVendor,
-						desc.idProduct);
+							 desc.idVendor,
+							 desc.idProduct);
 			auto device = FindLibusbDevice(dev);
 			if (device != nullptr)
 			{
@@ -181,6 +274,11 @@ namespace nsyshid::backend::libusb
 
 	BackendLibusb::~BackendLibusb()
 	{
+#if BOOST_OS_WINDOWS
+		m_waitThreadStop = true;
+		if (m_waitThread.joinable())
+			m_waitThread.join();
+#endif
 		if (m_callbackRegistered)
 		{
 			m_hotplugThreadStop = true;
@@ -202,7 +300,7 @@ namespace nsyshid::backend::libusb
 		if (ret < 0)
 		{
 			cemuLog_logDebug(LogType::Force,
-						"nsyshid::BackendLibusb::FindLibusbDevice(): failed to get device descriptor");
+							 "nsyshid::BackendLibusb::FindLibusbDevice(): failed to get device descriptor");
 			return nullptr;
 		}
 		uint8 busNumber = libusb_get_bus_number(dev);
@@ -267,7 +365,7 @@ namespace nsyshid::backend::libusb
 		if (desc.idVendor == 0x0e6f && desc.idProduct == 0x0241)
 		{
 			cemuLog_logDebug(LogType::Force,
-						"nsyshid::BackendLibusb::CheckAndCreateDevice(): lego dimensions portal detected");
+							 "nsyshid::BackendLibusb::CheckAndCreateDevice(): lego dimensions portal detected");
 		}
 		auto device = std::make_shared<DeviceLibusb>(m_ctx,
 													 desc.idVendor,
@@ -492,7 +590,7 @@ namespace nsyshid::backend::libusb
 		if (!handleLock->IsValid())
 		{
 			cemuLog_logDebug(LogType::Force,
-						"nsyshid::DeviceLibusb::read(): cannot read from a non-opened device\n");
+							 "nsyshid::DeviceLibusb::read(): cannot read from a non-opened device\n");
 			return ReadResult::Error;
 		}
 
@@ -525,8 +623,8 @@ namespace nsyshid::backend::libusb
 			return ReadResult::Success;
 		}
 		cemuLog_logDebug(LogType::Force,
-					"nsyshid::DeviceLibusb::read(): failed at endpoint 0x{:02x} with error message: {}", this->m_libusbEndpointIn,
-					libusb_error_name(ret));
+						 "nsyshid::DeviceLibusb::read(): failed at endpoint 0x{:02x} with error message: {}", this->m_libusbEndpointIn,
+						 libusb_error_name(ret));
 		return ReadResult::Error;
 	}
 
@@ -536,7 +634,7 @@ namespace nsyshid::backend::libusb
 		if (!handleLock->IsValid())
 		{
 			cemuLog_logDebug(LogType::Force,
-						"nsyshid::DeviceLibusb::write(): cannot write to a non-opened device\n");
+							 "nsyshid::DeviceLibusb::write(): cannot write to a non-opened device\n");
 			return WriteResult::Error;
 		}
 
@@ -565,8 +663,8 @@ namespace nsyshid::backend::libusb
 			return WriteResult::Success;
 		}
 		cemuLog_logDebug(LogType::Force,
-					"nsyshid::DeviceLibusb::write(): failed with error code: {}",
-					ret);
+						 "nsyshid::DeviceLibusb::write(): failed with error code: {}",
+						 ret);
 		return WriteResult::Error;
 	}
 
@@ -763,6 +861,9 @@ namespace nsyshid::backend::libusb
 	int DeviceLibusb::ClaimAllInterfaces(uint8 config_num)
 	{
 		const int ret = DoForEachInterface(m_config_descriptors, config_num, [this](uint8 i) {
+		// On macos detaching would fail without root or entitlement.
+		// We assume user is using GCAdapterDriver and therefore don't want to detach anything
+#if !defined(__APPLE__)
 			if (libusb_kernel_driver_active(this->m_libusbHandle, i))
 			{
 				const int ret2 = libusb_detach_kernel_driver(this->m_libusbHandle, i);
@@ -773,6 +874,7 @@ namespace nsyshid::backend::libusb
 					return ret2;
 				}
 			}
+#endif
 			return libusb_claim_interface(this->m_libusbHandle, i);
 		});
 		if (ret < LIBUSB_SUCCESS)

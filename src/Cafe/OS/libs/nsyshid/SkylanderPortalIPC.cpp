@@ -10,9 +10,9 @@
 #include "config/CemuConfig.h"
 #include "Common/FileStream.h"
 #include "Common/socket.h"
-#include "gui/wxgui.h"
 #include "input/InputManager.h"
 #include "util/helpers/helpers.h"
+#include "WindowSystem.h"
 
 #include <charconv>
 
@@ -239,10 +239,12 @@ namespace nsyshid::SkylanderPortalIPC
 		return "ok\n";
 	}
 
-	// also deletes the player's controller file, as InputManager does for every controller but the GamePad
+	// also deletes the player's controller file, or the next title would start with that player. A second GamePad's is kept
 	static std::string HandleControllerRemove(size_t player)
 	{
-		if (!InputManager::instance().delete_controller(player))
+		InputManager& input = InputManager::instance();
+		const auto controller = input.get_controller(player);
+		if (!controller || !input.delete_controller(player, controller->type() != EmulatedController::VPAD))
 			return "error not connected\n";
 		return "ok\n";
 	}
@@ -279,7 +281,7 @@ namespace nsyshid::SkylanderPortalIPC
 			return "error invalid player\n";
 
 		// the input settings window works on the same controllers, and saves them as it closes
-		if (g_inputConfigWindowHasFocus)
+		if (WindowSystem::InputConfigWindowHasFocus())
 			return "error input settings are open\n";
 
 		return add ? HandleControllerAdd((size_t)player) : HandleControllerRemove((size_t)player);
@@ -959,9 +961,10 @@ namespace nsyshid::SkylanderPortalIPC
 		if (s_server)
 			return;
 		const auto& config = GetConfig();
-		// nsyshid attaches the emulated devices from these settings as the title starts, right before this, and not again until
-		// the next title (BackendEmulated::AttachVisibleDevices). The server runs for any of them: hush serves every title
-		// with one, and a client tells a build without a device's commands by its "error unknown command"
+		// nsyshid attaches the emulated devices from these settings on the title's own thread as it loads nsyshid, right after
+		// this, and these three not again until the next title (BackendEmulated::AttachVisibleDevices). A figure put on before
+		// then waits in g_skyportal and the like. The server runs for any of them: hush serves every title with one, and a
+		// client tells a build without a device's commands by its "error unknown command"
 		const bool portal = config.emulated_usb_devices.emulate_skylander_portal.GetValue();
 		const bool base = config.emulated_usb_devices.emulate_infinity_base.GetValue();
 		const bool toypad = config.emulated_usb_devices.emulate_dimensions_toypad.GetValue();

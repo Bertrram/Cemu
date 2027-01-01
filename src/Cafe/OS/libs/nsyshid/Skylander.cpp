@@ -7,6 +7,7 @@
 
 #include "Common/FileStream.h"
 #include "audio/IAudioAPI.h"
+#include "config/CemuConfig.h"
 
 namespace nsyshid
 {
@@ -569,6 +570,38 @@ namespace nsyshid
 		return Device::ReadResult::Success;
 	}
 
+	// Plays them on the device picked for the portal in Cemu's audio settings. False when there is none, or it can't be used
+	static bool FeedPortalDevice(std::array<sint16, 32>& samples)
+	{
+		const std::wstring device = GetConfig().portal_device;
+		if (device.empty())
+			return false;
+
+		std::unique_lock lock(g_audioMutex);
+		if (!g_portalAudio)
+		{
+			// one that failed isn't looked for again, as the game writes many times a second
+			static std::wstring s_failedDevice;
+			if (device == s_failedDevice)
+				return false;
+			try
+			{
+				g_portalAudio = IAudioAPI::CreateDeviceFromConfig(IAudioAPI::AudioType::Portal, 8000, 32, 16);
+			}
+			catch (const std::runtime_error& ex)
+			{
+				cemuLog_log(LogType::Force, "can't initialize portal audio: {}", ex.what());
+			}
+			if (!g_portalAudio)
+			{
+				s_failedDevice = device;
+				return false;
+			}
+		}
+		g_portalAudio->FeedBlock(samples.data());
+		return true;
+	}
+
 	Device::WriteResult SkylanderPortalDevice::Write(WriteMessage* message)
 	{
 		// What Trap Team plays on the Traptanium Portal's speaker: 32 samples
@@ -577,14 +610,16 @@ namespace nsyshid
 		// emulators' comments call the samples unsigned, but both read them as
 		// signed little endian, as this does (upstream Cemu's Skylander.cpp
 		// line 576; Dolphin's AudioCommon/Mixer.cpp lines 301 to 303 at
-		// 3eb30c7, read 27 October 2026). They are mixed into the TV's sound
-		// (audio/IAudioAPI.cpp)
+		// 3eb30c7, read 27 October 2026). They go to the device picked for the
+		// portal in Cemu's audio settings, and with none picked into the TV's
+		// sound (audio/IAudioAPI.cpp)
 		if (message->length == 64)
 		{
 			std::array<sint16, 32> samples;
 			for (size_t i = 0; i < samples.size(); i++)
 				samples[i] = static_cast<sint16>(message->data[i * 2] | (message->data[i * 2 + 1] << 8));
-			PortalSpeaker_PushSamples(samples.data(), samples.size());
+			if (!FeedPortalDevice(samples))
+				PortalSpeaker_PushSamples(samples.data(), samples.size());
 		}
 		message->bytesWritten = message->length;
 		return Device::WriteResult::Success;
@@ -632,20 +667,20 @@ namespace nsyshid
 		*(uint16be*)(currentWritePtr + 7) = 0x001D; // wDescriptorLength
 		currentWritePtr = currentWritePtr + 9;
 		// endpoint descriptor 1
-		*(uint8*)(currentWritePtr + 0) = 7;		  // bLength
-		*(uint8*)(currentWritePtr + 1) = 0x05;	  // bDescriptorType
-		*(uint8*)(currentWritePtr + 2) = 0x81;	  // bEndpointAddress
-		*(uint8*)(currentWritePtr + 3) = 0x03;	  // bmAttributes
+		*(uint8*)(currentWritePtr + 0) = 7;			// bLength
+		*(uint8*)(currentWritePtr + 1) = 0x05;		// bDescriptorType
+		*(uint8*)(currentWritePtr + 2) = 0x81;		// bEndpointAddress
+		*(uint8*)(currentWritePtr + 3) = 0x03;		// bmAttributes
 		*(uint16be*)(currentWritePtr + 4) = 0x0040; // wMaxPacketSize
-		*(uint8*)(currentWritePtr + 6) = 0x01;	  // bInterval
+		*(uint8*)(currentWritePtr + 6) = 0x01;		// bInterval
 		currentWritePtr = currentWritePtr + 7;
 		// endpoint descriptor 2
-		*(uint8*)(currentWritePtr + 0) = 7;		  // bLength
-		*(uint8*)(currentWritePtr + 1) = 0x05;	  // bDescriptorType
-		*(uint8*)(currentWritePtr + 2) = 0x02;	  // bEndpointAddress
-		*(uint8*)(currentWritePtr + 3) = 0x03;	  // bmAttributes
+		*(uint8*)(currentWritePtr + 0) = 7;			// bLength
+		*(uint8*)(currentWritePtr + 1) = 0x05;		// bDescriptorType
+		*(uint8*)(currentWritePtr + 2) = 0x02;		// bEndpointAddress
+		*(uint8*)(currentWritePtr + 3) = 0x03;		// bmAttributes
 		*(uint16be*)(currentWritePtr + 4) = 0x0040; // wMaxPacketSize
-		*(uint8*)(currentWritePtr + 6) = 0x01;	  // bInterval
+		*(uint8*)(currentWritePtr + 6) = 0x01;		// bInterval
 		currentWritePtr = currentWritePtr + 7;
 
 		cemu_assert_debug((currentWritePtr - configurationDescriptor) == 0x29);
@@ -656,8 +691,8 @@ namespace nsyshid
 	}
 
 	bool SkylanderPortalDevice::SetIdle(uint8 ifIndex,
-									 uint8 reportId,
-									 uint8 duration)
+										uint8 reportId,
+										uint8 duration)
 	{
 		return true;
 	}
@@ -975,6 +1010,7 @@ namespace nsyshid
 
 		replyBuf[0] = 'Q';
 		replyBuf[2] = block;
+		cemu_assert(block < (SKY_FIGURE_SIZE/16));
 		if (skylander.IsKnownToTitle())
 		{
 			replyBuf[1] = (0x10 | skyNum);
@@ -986,8 +1022,7 @@ namespace nsyshid
 		}
 	}
 
-	void SkylanderUSB::WriteBlock(uint8 skyNum, uint8 block,
-								  const uint8* toWriteBuf, uint8* replyBuf)
+	void SkylanderUSB::WriteBlock(uint8 skyNum, uint8 block, const uint8* toWriteBuf, uint8* replyBuf)
 	{
 		std::lock_guard lock(m_skyMutex);
 
@@ -995,7 +1030,7 @@ namespace nsyshid
 
 		replyBuf[0] = 'W';
 		replyBuf[2] = block;
-
+		cemu_assert(block < (SKY_FIGURE_SIZE/16));
 		if (skylander.IsKnownToTitle())
 		{
 			replyBuf[1] = (0x10 | skyNum);
