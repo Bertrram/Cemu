@@ -823,6 +823,9 @@ namespace nsyshid
 
 		infFile->SetPosition(0);
 		infFile->writeData(data.data(), data.size());
+#if !BOOST_OS_WINDOWS
+		infFile->Flush();
+#endif
 	}
 
 	bool InfinityUSB::RemoveFigure(uint8 position)
