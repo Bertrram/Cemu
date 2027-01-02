@@ -99,6 +99,8 @@ add_library(CemuCafe
   HW/Latte/Core/ButtonIcons.cpp
   HW/Latte/Core/ButtonIcons.h
   HW/Latte/Core/ButtonIconSet.h
+  HW/Latte/Core/DrawWatch.cpp
+  HW/Latte/Core/DrawWatch.h
   HW/Latte/Core/FetchShader.cpp
   HW/Latte/Core/FetchShader.h
   HW/Latte/Core/LatteAsyncCommands.cpp

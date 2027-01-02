@@ -1,6 +1,7 @@
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
 #include "Cafe/OS/libs/gx2/GX2.h" // todo - remove dependency
 #include "Cafe/HW/Latte/Core/ButtonIcons.h"
+#include "Cafe/HW/Latte/Core/DrawWatch.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteDraw.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
@@ -252,6 +253,7 @@ void LatteThread_Exit()
 	if (g_renderer)
 		g_renderer->Shutdown();
 	ButtonIcons::Shutdown();
+	DrawWatch::Shutdown();
     // clean up vertex/uniform cache
     LatteBufferCache_UnloadAll();
 	// clean up texture cache

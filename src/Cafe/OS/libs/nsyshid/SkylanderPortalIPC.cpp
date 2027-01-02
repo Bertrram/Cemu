@@ -8,6 +8,7 @@
 #include "Skylander.h"
 
 #include "Cafe/HW/Latte/Core/ButtonIcons.h"
+#include "Cafe/HW/Latte/Core/DrawWatch.h"
 #include "config/CemuConfig.h"
 #include "Common/FileStream.h"
 #include "Common/socket.h"
@@ -26,8 +27,8 @@
 
 // The protocol is the one RPCS3's Skylanders portal server speaks (rpcs3/Emu/Io/SkylanderPortalIPC.cpp,
 // added in RPCS3 commit dfc486f), so that a launcher drives both emulators the same way:
-// one line per connection, one reply, then the connection is closed. "hello", "create", "hush", "icons" and "controller" are
-// Cemu's own, and so are the Infinity Base's commands and the Dimensions Toypad's, which all start with "infinity" or "toypad"
+// one line per connection, one reply, then the connection is closed. "hello", "create", "hush", "icons", "watch" and "controller"
+// are Cemu's own, and so are the Infinity Base's commands and the Dimensions Toypad's, which all start with "infinity" or "toypad"
 // so that none can be taken for the portal's.
 
 namespace nsyshid::SkylanderPortalIPC
@@ -105,6 +106,14 @@ namespace nsyshid::SkylanderPortalIPC
 		const char* end = text.data() + text.size();
 		const auto result = std::from_chars(text.data(), end, value);
 		return result.ec == std::errc() && result.ptr == end;
+	}
+
+	// always written out in full, as 16 hexadecimal digits
+	static bool ParseHash(std::string_view text, uint64& hash)
+	{
+		const char* end = text.data() + text.size();
+		const auto result = std::from_chars(text.data(), end, hash, 16);
+		return text.size() == 16 && result.ec == std::errc() && result.ptr == end;
 	}
 
 	static std::string HandleStatus()
@@ -234,9 +243,8 @@ namespace nsyshid::SkylanderPortalIPC
 		{
 			rest.remove_prefix(1); // the space or the comma
 			const std::string_view text = rest.substr(0, rest.find(','));
-			uint64 hash = 0;
-			const auto result = std::from_chars(text.data(), text.data() + text.size(), hash, 16);
-			if (text.size() != 16 || result.ec != std::errc() || result.ptr != text.data() + text.size())
+			uint64 hash;
+			if (!ParseHash(text, hash))
 				return "error invalid hash\n";
 			hashes.insert(hash);
 			rest.remove_prefix(text.size());
@@ -273,6 +281,46 @@ namespace nsyshid::SkylanderPortalIPC
 			return "error path must be absolute\n";
 		if (!ButtonIcons::Show(_utf8ToPath(argument)))
 			return "error not a set of button icons\n";
+		return "ok\n";
+	}
+
+	// "watch <number>:<index count>:<hash>[,...]" has every draw checked for these meshes, "watch off" ends it, and "watch"
+	// alone answers the numbers drawn in the last few frames, "none" or, when nothing is watched for, "off". The hash is 16
+	// hexadecimal digits. It stays after the connection is closed and until the title ends
+	static std::string HandleWatch(std::string_view argument)
+	{
+		if (argument.empty())
+		{
+			const auto seen = DrawWatch::GetSeen();
+			if (!seen)
+				return "ok off\n";
+			return seen->empty() ? "ok none\n" : fmt::format("ok {}\n", fmt::join(*seen, " "));
+		}
+		std::vector<DrawWatch::Mesh> meshes;
+		if (argument != "off")
+		{
+			for (std::string_view rest = argument;;)
+			{
+				const std::string_view text = rest.substr(0, rest.find(','));
+				const size_t countStart = text.find(':') + 1;
+				const size_t hashStart = text.find(':', countStart) + 1;
+				if (countStart == 0 || hashStart == 0)
+					return "error invalid mesh\n";
+				sint64 number, count;
+				if (!ParseNumber(text.substr(0, countStart - 1), number) || number < 0 || number > 0xFFFF)
+					return "error invalid number\n";
+				if (!ParseNumber(text.substr(countStart, hashStart - 1 - countStart), count) || count < 1 || count > DrawWatch::MAX_INDEX_COUNT)
+					return "error invalid index count\n";
+				uint64 hash;
+				if (!ParseHash(text.substr(hashStart), hash))
+					return "error invalid hash\n";
+				meshes.push_back({(uint32)number, (uint32)count, hash});
+				if (text.size() == rest.size())
+					break;
+				rest.remove_prefix(text.size() + 1);
+			}
+		}
+		DrawWatch::Watch(std::move(meshes));
 		return "ok\n";
 	}
 
@@ -838,6 +886,9 @@ namespace nsyshid::SkylanderPortalIPC
 
 		if (command == "icons")
 			return HandleIcons(arguments);
+
+		if (command == "watch")
+			return HandleWatch(arguments);
 
 		if (command == "controller")
 			return HandleController(arguments);
